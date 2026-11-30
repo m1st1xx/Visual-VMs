@@ -685,6 +685,40 @@ public class VboxTests
         Assert.False(Vbox.IsIntnetName(new string('a', 101)));
     }
 
+    // captured from VBoxManage 7.2.22 in the sandbox (QA run 2026-11-30): Cyrillic name, natnetwork, hostonly, bridged, cable off, duplicate MAC
+    [Fact]
+    public void RealVbox7222OutputDrivesNicsCablesAndDuplicates()
+    {
+        var a = Vbox.ParseInfo(
+            "name=\"QA-A\"\r\nVMState=\"poweroff\"\r\n" +
+            "nic1=\"intnet\"\r\nintnet1=\"qa-shared\"\r\nmacaddress1=\"080027277FAA\"\r\ncableconnected1=\"off\"\r\n" +
+            "nic2=\"nat\"\r\nmacaddress2=\"080027A1ABFD\"\r\ncableconnected2=\"on\"\r\nnic3=\"none\"\r\n" +
+            "nic4=\"bridged\"\r\nbridgeadapter4=\"Intel(R) 82574L Gigabit Network Connection\"\r\nmacaddress4=\"08002787A676\"\r\ncableconnected4=\"on\"\r\n" +
+            "nic5=\"none\"\r\nnic6=\"none\"\r\nnic7=\"none\"\r\nnic8=\"none\"\r\n");
+        var t = Vbox.ParseInfo(
+            "name=\"Тест-ВМ\"\r\nCfgFile=\"C:\\\\Users\\\\Администратор\\\\VirtualBox VMs\\\\Тест-ВМ\\\\Тест-ВМ.vbox\"\r\nVMState=\"saved\"\r\n" +
+            "nic1=\"natnetwork\"\r\nnat-network1=\"qa-natnet\"\r\nmacaddress1=\"080027A1ABFD\"\r\ncableconnected1=\"on\"\r\n" +
+            "nic2=\"hostonly\"\r\nhostonlyadapter2=\"VirtualBox Host-Only Ethernet Adapter\"\r\nmacaddress2=\"08002714EFF9\"\r\ncableconnected2=\"on\"\r\n");
+        var va = new VmNode { Uuid = Guid.NewGuid().ToString(), Name = a["name"], Nics = Vbox.ParseNics(a) };
+        var vt = new VmNode { Uuid = Guid.NewGuid().ToString(), Name = t["name"], Nics = Vbox.ParseNics(t) };
+        Assert.Equal(new[] { 1, 2, 4 }, va.Nics.Select(n => n.Index));
+        Assert.False(va.Nics[0].Connected);
+        Assert.Equal(("bridged", "Intel(R) 82574L Gigabit Network Connection"), (va.Nics[2].Type, va.Nics[2].Net));
+        Assert.Equal(@"C:\Users\Администратор\VirtualBox VMs\Тест-ВМ\Тест-ВМ.vbox", t["CfgFile"]);
+        Assert.Equal(new[] { new Nic(1, "natnetwork", "qa-natnet", "080027A1ABFD"), new Nic(2, "hostonly", "VirtualBox Host-Only Ethernet Adapter", "08002714EFF9") }, vt.Nics);
+        Assert.NotNull(Vbox.Blocker(t));
+        Assert.Null(Vbox.Blocker(a));
+
+        var dup = Assert.Single(Topology.DuplicateMacs(new[] { va, vt }));
+        Assert.Equal("080027A1ABFD", dup.Key);
+        Assert.Equal(new[] { (va, 2), (vt, 1) }, dup.Value.Select(x => (x.Vm, x.Nic.Index)));
+
+        // QA-A nic1 is the only qa-shared member here -> auto hub; natnetwork and nat both draw to the cloud; bridged/hostonly draw nothing
+        var edges = Topology.Infer(new() { va, vt }, new(), new Dictionary<string, string> { ["qa-shared"] = "qa-shared" });
+        Assert.Equal(2, edges.Count(e => e.Kind == EdgeKind.Nat));
+        Assert.Single(edges, e => e.Kind == EdgeKind.Hub);
+    }
+
     [Fact]
     public void BlockerOnSavedState()
     {
