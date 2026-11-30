@@ -520,7 +520,8 @@ public class UiSmokeTests
                 Assert.NotNull(w.Icon);
                 foreach (var key in new[] { "Router", "Server", "Client", "Cloud" })
                     Assert.IsAssignableFrom<System.Windows.Media.Geometry>(w.FindResource(key));
-                new CreateVmWindow();
+                new CreateVmWindow(Platform.VirtualBox, Path.GetTempPath());
+                new CreateVmWindow(Platform.Vmware, Path.GetTempPath());
                 new AddVmsWindow(new() { ("a", @"C:\a\a.vmx") });
             }
             catch (Exception ex) { error = ex; }
@@ -529,5 +530,310 @@ public class UiSmokeTests
         t.Start();
         t.Join();
         Assert.Null(error);
+    }
+}
+
+public class VboxTests
+{
+    // sandbox: VirtualBox 7.2.22, profile "Администратор"
+    const string Info =
+        "name=\"probe1\"\r\n" +
+        "CfgFile=\"C:\\\\Users\\\\Администратор\\\\VirtualBox VMs\\\\probe1\\\\probe1.vbox\"\r\n" +
+        "VMState=\"running\"\r\nmemory=256\r\n" +
+        "nic1=\"intnet\"\r\nintnet1=\"probe-seg\"\r\nmacaddress1=\"080027499E82\"\r\ncableconnected1=\"on\"\r\nnictype1=\"82540EM\"\r\n" +
+        "nic2=\"nat\"\r\nmacaddress2=\"080027AAAAAA\"\r\ncableconnected2=\"on\"\r\nnictype2=\"82540EM\"\r\n" +
+        "nic3=\"none\"\r\nnic4=\"none\"\r\nnic5=\"none\"\r\nnic6=\"none\"\r\nnic7=\"none\"\r\nnic8=\"none\"\r\n" +
+        "firmware=\"EFI\"\r\ngraphicscontroller=\"vmsvga\"\r\n";
+
+    [Fact]
+    public void ParseInfoValues()
+    {
+        var i = Vbox.ParseInfo(Info + "name=\"dup\"\r\n\"SATA-0-0\"=\"C:\\\\a \\\"q\\\".vdi\"\r\ndesc=\"a\\nb\"\r\njunk line\r\n=nokey\r\n");
+        Assert.Equal("probe1", i["name"]); // first duplicate wins
+        Assert.Equal(@"C:\Users\Администратор\VirtualBox VMs\probe1\probe1.vbox", i["CfgFile"]);
+        Assert.Equal("256", i["memory"]);
+        Assert.Equal("C:\\a \"q\".vdi", i["SATA-0-0"]);
+        Assert.Equal("a\nb", i["desc"]);
+        Assert.False(i.ContainsKey("junk line"));
+    }
+
+    [Fact]
+    public void ParseNicsSandboxSample()
+    {
+        Assert.Equal(new[] { new Nic(1, "pvn", "probe-seg", "080027499E82", true), new Nic(2, "nat", null, "080027AAAAAA", true) },
+            Vbox.ParseNics(Vbox.ParseInfo(Info)));
+    }
+
+    [Fact]
+    public void ParseNicsAllKinds()
+    {
+        var i = Vbox.ParseInfo(
+            "nictype1=\"82540EM\"\nnic1=\"natnetwork\"\nnat-network1=\"lab\"\n" +
+            "nic2=\"bridged\"\nbridgeadapter2=\"Intel Ethernet\"\n" +
+            "nic3=\"hostonly\"\nhostonlyadapter3=\"VirtualBox Host-Only Ethernet Adapter\"\nnic4=\"hostonlynet\"\n" +
+            "nic5=\"null\"\nnic6=\"intnet\"\nintnet6=\"x\"\ncableconnected6=\"off\"\nnic7=\"generic\"\nnic12=\"nat\"\nnicspeed1=\"0\"\n");
+        Assert.Equal(new[]
+        {
+            new Nic(1, "natnetwork", "lab"), new Nic(2, "bridged", "Intel Ethernet"), new Nic(3, "hostonly", "VirtualBox Host-Only Ethernet Adapter"),
+            new Nic(4, "hostonly", null), new Nic(5, "null", null), new Nic(6, "pvn", "x", null, false), new Nic(7, "generic", null), new Nic(12, "nat", null),
+        }, Vbox.ParseNics(i));
+        Assert.True(new Nic(1, "natnetwork", "lab").IsCloud);
+    }
+
+    [Fact]
+    public void VboxNicsAddUsesFirstFreeSlot()
+    {
+        var n = new VboxNics(Vbox.ParseInfo(Info));
+        Assert.Equal(3, n.AddNic("pvn", "r1-r2"));
+        Assert.Equal(4, n.AddNic("nat"));
+        Assert.Equal(new[]
+        {
+            "--nic3", "intnet", "--intnet3", "r1-r2", "--cable-connected3", "on", "--nic-type3", "82540EM",
+            "--nic4", "nat", "--cable-connected4", "on", "--nic-type4", "82540EM",
+        }, n.Args);
+        Assert.Equal(new[] { "--nic3", "none", "--nic4", "none" }, n.Undo);
+        Assert.Contains(new Nic(3, "pvn", "r1-r2", null, true), n.Nics());
+    }
+
+    [Fact]
+    public void VboxNicsWithoutEnabledAdapterSkipsNicType()
+    {
+        var n = new VboxNics(Vbox.ParseInfo("nic1=\"none\"\nnic2=\"none\"\nnictype1=\"Am79C973\"\n"));
+        Assert.Equal(1, n.AddNic("nat"));
+        Assert.Equal(new[] { "--nic1", "nat", "--cable-connected1", "on" }, n.Args);
+    }
+
+    [Fact]
+    public void VboxNicsAllSlotsTakenThrows()
+    {
+        var n = new VboxNics(Vbox.ParseInfo("nic1=\"nat\"\nnic2=\"intnet\"\nintnet2=\"a\"\n"));
+        Assert.Contains("заняты", Assert.Throws<InvalidOperationException>(() => n.AddNic("nat")).Message);
+        Assert.Empty(n.Args);
+    }
+
+    [Fact]
+    public void VboxNicsRemoveAndUndoTouchedOnce()
+    {
+        var n = new VboxNics(Vbox.ParseInfo(Info + "nic9=\"natnetwork\"\nnat-network9=\"lab\"\ncableconnected9=\"off\"\n"));
+        n.RemoveNic(1);
+        Assert.Equal(1, n.AddNic("pvn", "other")); // same slot again: still one undo entry
+        n.RemoveNic(9);
+        n.RemoveNic(2);
+        Assert.Equal(new[] { "--nic1", "none", "--nic1", "intnet", "--intnet1", "other", "--cable-connected1", "on", "--nic-type1", "82540EM", "--nic9", "none", "--nic2", "none" }, n.Args);
+        Assert.Equal(new[]
+        {
+            "--nic1", "intnet", "--intnet1", "probe-seg", "--cable-connected1", "on", "--nic-type1", "82540EM",
+            "--nic2", "nat", "--cable-connected2", "on", "--nic-type2", "82540EM",
+            "--nic9", "natnetwork", "--nat-network9", "lab", "--cable-connected9", "off",
+        }, n.Undo);
+    }
+
+    [Fact]
+    public void ParseListsAndCreate()
+    {
+        Assert.Equal(new[] { "1599ef0f-9c74-4611-9ec3-7da485cbbc04", "aaaaaaaa-0000-0000-0000-00000000000b" },
+            Vbox.ParseRunning("\"probe1\" {1599EF0F-9c74-4611-9ec3-7da485cbbc04}\r\n\"x y\" {aaaaaaaa-0000-0000-0000-00000000000B}\r\n").Order());
+        Assert.Empty(Vbox.ParseRunning(""));
+        Assert.Equal(new[] { ("probe 1", "1599ef0f-9c74-4611-9ec3-7da485cbbc04") },
+            Vbox.ParseVms("\"probe 1\" {1599EF0F-9C74-4611-9EC3-7DA485CBBC04}\r\n\"<inaccessible>\" {aaaaaaaa-0000-0000-0000-00000000000b}\r\n"));
+        var (uuid, settings) = Vbox.ParseCreate(
+            "Virtual machine 'тест' is created and registered.\r\nUUID: 1599EF0F-9c74-4611-9ec3-7da485cbbc04\r\n" +
+            "Settings file: 'C:\\Users\\Администратор\\VirtualBox VMs\\тест\\тест.vbox'\r\n");
+        Assert.Equal("1599ef0f-9c74-4611-9ec3-7da485cbbc04", uuid);
+        Assert.Equal(@"C:\Users\Администратор\VirtualBox VMs\тест\тест.vbox", settings);
+        Assert.Equal(((string?)null, (string?)null), Vbox.ParseCreate("garbage"));
+    }
+
+    [Fact]
+    public void ParseGuestPropsBothFormats()
+    {
+        var old = Vbox.ParseGuestProps(
+            "Name: /VirtualBox/GuestInfo/Net/0/V4/IP, value: 10.0.0.1, timestamp: 1, flags: \r\n" +
+            "Name: /VirtualBox/GuestInfo/Net/0/MAC, value: 080027499E82, timestamp: 1, flags: \r\n" +
+            "Name: /VirtualBox/GuestAdd/Version, value: 7.2.22, timestamp: 1, flags: \r\n");
+        Assert.Null(old.Note);
+        Assert.Equal("10.0.0.1", old.IpByMac["080027499E82"]);
+
+        var v7 = Vbox.ParseGuestProps(
+            "  /VirtualBox/GuestAdd/Version = '7.2.22' @ 2026-11-30T10:00:00.000Z\n" +
+            "  /VirtualBox/GuestInfo/Net/1/MAC = '080027aaaaaa' @ 2026-11-30T10:00:00.000Z\n" +
+            "  /VirtualBox/GuestInfo/Net/1/V4/IP = '192.168.1.5' @ 2026-11-30T10:00:00.000Z, TRANSIENT\n" +
+            "  /VirtualBox/GuestInfo/Net/0/MAC = '080027bbbbbb' @ x\n");
+        Assert.Equal(new Dictionary<string, string> { ["080027AAAAAA"] = "192.168.1.5" }, v7.IpByMac);
+
+        Assert.Equal("нет Guest Additions", Vbox.ParseGuestProps("No properties found.").Note);
+        Assert.Equal("Guest Additions ещё не сообщили адреса", Vbox.ParseGuestProps("  /VirtualBox/GuestAdd/Version = '7.2.22' @ x\n").Note);
+    }
+
+    [Theory]
+    [InlineData("lan1", true)]
+    [InlineData("r1-тест", true)]
+    [InlineData("a b", true)]
+    [InlineData("-lan", false)]
+    [InlineData("a\"b", false)]
+    [InlineData("a\nb", false)]
+    [InlineData("a\tb", false)]
+    [InlineData("  ", false)]
+    [InlineData("", false)]
+    [InlineData(null, false)]
+    public void IntnetNames(string? name, bool ok) => Assert.Equal(ok, Vbox.IsIntnetName(name));
+
+    [Fact]
+    public void IntnetNameLength()
+    {
+        Assert.True(Vbox.IsIntnetName(new string('a', 100)));
+        Assert.False(Vbox.IsIntnetName(new string('a', 101)));
+    }
+
+    [Fact]
+    public void BlockerOnSavedState()
+    {
+        Assert.NotNull(Vbox.Blocker(new() { ["VMState"] = "saved" }));
+        Assert.NotNull(Vbox.Blocker(new() { ["VMState"] = "aborted-saved" }));
+        Assert.Null(Vbox.Blocker(new() { ["VMState"] = "poweroff" }));
+    }
+}
+
+public class PlatformModelTests
+{
+    [Fact]
+    public void KvNicsMacAndCable()
+    {
+        var f = new KvFile(
+            "ethernet0.present = \"TRUE\"\nethernet0.addressType = \"static\"\nethernet0.address = \"00:50:56:00:00:01\"\nethernet0.generatedAddress = \"00:0c:29:00:00:09\"\n" +
+            "ethernet1.present = \"TRUE\"\nethernet1.generatedAddress = \"00:0c:29:aa:bb:cc\"\nethernet1.startConnected = \"false\"\n" +
+            "ethernet2.present = \"TRUE\"\nethernet2.addressType = \"generated\"\n");
+        Assert.Equal(new[]
+        {
+            new Nic(0, "bridged", null, "00:50:56:00:00:01", true), new Nic(1, "bridged", null, "00:0c:29:aa:bb:cc", false), new Nic(2, "bridged", null, null, true),
+        }, f.Nics());
+    }
+
+    static VmNode Vm(string name, params Nic[] nics) => new() { Uuid = Guid.NewGuid().ToString(), Name = name, X = 100, Y = 100, Nics = nics.ToList() };
+
+    [Fact]
+    public void InferWithIntnetKeys()
+    {
+        var segs = new Dictionary<string, string> { ["lab"] = "lab" };
+        var direct = Assert.Single(Topology.Infer(new() { Vm("a", new Nic(1, "pvn", "lab")), Vm("b", new Nic(3, "pvn", "lab")) }, new(), segs));
+        Assert.Equal((EdgeKind.Direct, "lab"), (direct.Kind, direct.PvnId));
+        var hubs = new List<HubNode>();
+        Topology.Infer(new() { Vm("a", new Nic(1, "pvn", "lab")), Vm("b", new Nic(1, "pvn", "lab")), Vm("c", new Nic(2, "pvn", "lab")) }, hubs, segs);
+        Assert.Equal(("lab", "lab"), (Assert.Single(hubs).Name, hubs[0].PvnId));
+        var vm = Vm("n", new Nic(1, "natnetwork", "NatNetwork"), new Nic(2, "pvn", null));
+        var nat = Assert.Single(Topology.Infer(new() { vm }, new(), segs));
+        Assert.Equal(EdgeKind.Nat, nat.Kind);
+        Assert.Equal((vm, 1), Assert.Single(nat.Ends));
+    }
+
+    [Fact]
+    public void MacHelpers()
+    {
+        Assert.Equal("0050560000AB", Topology.NormMac("00:50:56:00:00:ab"));
+        Assert.Equal("0050560000AB", Topology.NormMac("00-50-56-00-00-AB"));
+        Assert.Null(Topology.NormMac("00:50:56"));
+        Assert.Null(Topology.NormMac("zz5056000000"));
+        Assert.Null(Topology.NormMac(null));
+        Assert.Equal("08:00:27:49:9E:82", Topology.FormatMac("080027499e82"));
+    }
+
+    [Fact]
+    public void DuplicateMacsAcrossAndWithinVms()
+    {
+        var a = Vm("a", new Nic(0, "nat", null, "00:0c:29:aa:bb:cc"), new Nic(1, "pvn", "x", null), new Nic(2, "pvn", "y", "000C29112233"));
+        var b = Vm("b", new Nic(1, "nat", null, "000C29AABBCC"), new Nic(2, "nat", null, null));
+        var c = Vm("c", new Nic(1, "nat", null, "00-0C-29-11-22-33"), new Nic(2, "nat", null, "00:0C:29:11:22:33"));
+        var d = Topology.DuplicateMacs(new[] { a, b, c });
+        Assert.Equal(new[] { "000C29112233", "000C29AABBCC" }, d.Keys.Order());
+        Assert.Equal(new[] { a, b }, d["000C29AABBCC"].Select(x => x.Vm));
+        Assert.Equal(3, d["000C29112233"].Count);
+        Assert.Empty(Topology.DuplicateMacs(new[] { b }));
+    }
+
+    static string Temp() => Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".vvm");
+
+    [Fact]
+    public void OldSchemeIsVmwareAndVmwareWritesNoUuid()
+    {
+        var path = Temp();
+        try
+        {
+            File.WriteAllText(path, "{\"vms\":[{\"uuid\":\"1599ef0f-9c74-4611-9ec3-7da485cbbc04\",\"vmx\":\"C:\\\\a\\\\a.vmx\"}]}");
+            var s = Scheme.Load(path);
+            Assert.Equal(Platform.Vmware, s.Platform);
+            Assert.Null(Assert.Single(s.Vms).Uuid);
+            Assert.Equal(@"C:\a\a.vmx", s.Vms[0].Id);
+            s.Save(path);
+            var json = File.ReadAllText(path);
+            Assert.Contains("\"platform\": \"Vmware\"", json);
+            Assert.DoesNotContain("uuid", json);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public void VboxSchemeRoundTrip()
+    {
+        var s = new Scheme { Platform = Platform.VirtualBox };
+        s.Vms.Add(new VmNode { Uuid = "1599ef0f-9c74-4611-9ec3-7da485cbbc04", Vmx = @"C:\Users\Администратор\VirtualBox VMs\probe1\probe1.vbox", Purpose = Purpose.Server });
+        s.Hubs.Add(new HubNode { Name = "lan1", PvnId = "lan1" });
+        var path = Temp();
+        try
+        {
+            s.Save(path);
+            var json = File.ReadAllText(path);
+            Assert.Contains("\"platform\": \"VirtualBox\"", json);
+            Assert.Contains("\"uuid\": \"1599ef0f-9c74-4611-9ec3-7da485cbbc04\"", json);
+            var l = Scheme.Load(path);
+            Assert.Equal(Platform.VirtualBox, l.Platform);
+            var v = Assert.Single(l.Vms);
+            Assert.Equal(("1599ef0f-9c74-4611-9ec3-7da485cbbc04", s.Vms[0].Vmx, Purpose.Server), (v.Id, v.Vmx, v.Purpose));
+            Assert.Equal("lan1", Assert.Single(l.Hubs).PvnId);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public void VboxSchemeLoadValidates()
+    {
+        var path = Temp();
+        try
+        {
+            File.WriteAllText(path, """
+                {"platform":"VirtualBox",
+                 "vms":[null,{"vmx":"C:\\a\\a.vbox"},{"uuid":"nope"},{"uuid":"--delete"},
+                        {"uuid":"{1599EF0F-9C74-4611-9EC3-7DA485CBBC04}","vmx":"\\\\srv\\a.vbox"},
+                        {"uuid":"aaaaaaaa-0000-0000-0000-00000000000b","vmx":"C:\\a\\a.vbox"},
+                        {"uuid":"bbbbbbbb-0000-0000-0000-00000000000b","vmx":"C:\\a\\a.vmx"}],
+                 "hubs":[{"name":"ok","pvnId":"lab 1"},{"name":"x","pvnId":"-evil"},{"name":"x","pvnId":"a\"b"},{"name":"x","pvnId":"a\nb"},
+                         {"name":"x","pvnId":""},{"name":"x","pvnId":"52 ab 01 02 03 04 05 06-07 08 09 0a 0b 0c 0d 0e"}]}
+                """);
+            var s = Scheme.Load(path);
+            Assert.Equal(new[] { ("1599ef0f-9c74-4611-9ec3-7da485cbbc04", ""), ("aaaaaaaa-0000-0000-0000-00000000000b", @"C:\a\a.vbox"), ("bbbbbbbb-0000-0000-0000-00000000000b", "") },
+                s.Vms.Select(v => (v.Uuid!, v.Vmx)));
+            Assert.Equal(new[] { "lab 1", "52 ab 01 02 03 04 05 06-07 08 09 0a 0b 0c 0d 0e" }, s.Hubs.Select(h => h.PvnId));
+
+            File.WriteAllText(path, "{\"platform\":\"HyperV\"}");
+            Assert.ThrowsAny<System.Text.Json.JsonException>(() => Scheme.Load(path));
+            File.WriteAllText(path, "{\"platform\":7}");
+            Assert.ThrowsAny<System.Text.Json.JsonException>(() => Scheme.Load(path));
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public void AppSettingsDefaultsAndRoundTrip()
+    {
+        var path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString(), "settings.json");
+        try
+        {
+            Assert.False(AppSettings.Load(path).AdapterLabels); // missing
+            new AppSettings(true).Save(path);
+            Assert.Contains("\"adapterLabels\": true", File.ReadAllText(path));
+            Assert.True(AppSettings.Load(path).AdapterLabels);
+            File.WriteAllText(path, "{ broken");
+            Assert.False(AppSettings.Load(path).AdapterLabels);
+        }
+        finally { Directory.Delete(Path.GetDirectoryName(path)!, true); }
     }
 }

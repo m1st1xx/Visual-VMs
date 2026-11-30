@@ -6,7 +6,7 @@ using System.Text.RegularExpressions;
 namespace VisualVMs;
 
 /// <summary>Line-preserving editor for VMware key = "value" files (.vmx, preferences.ini, inventory.vmls).</summary>
-public class KvFile
+public class KvFile : INics
 {
     static readonly Regex KeyRx = new(@"^\s*([^=]+?)\s*=\s*""(.*)""\s*$");
     static readonly Regex PvnRx = new(@"^([0-9a-f]{2} ){7}[0-9a-f]{2}-([0-9a-f]{2} ){7}[0-9a-f]{2}$", RegexOptions.IgnoreCase);
@@ -106,11 +106,16 @@ public class KvFile
         var list = new List<Nic>();
         for (int n = 0; n < 10; n++)
             if (string.Equals(Get($"ethernet{n}.present"), "TRUE", StringComparison.OrdinalIgnoreCase))
-                list.Add(new Nic(n, (Get($"ethernet{n}.connectionType") ?? "bridged").ToLowerInvariant(), Get($"ethernet{n}.pvnID")));
+            {
+                bool isStatic = string.Equals(Get($"ethernet{n}.addressType"), "static", StringComparison.OrdinalIgnoreCase);
+                list.Add(new Nic(n, (Get($"ethernet{n}.connectionType") ?? "bridged").ToLowerInvariant(), Get($"ethernet{n}.pvnID"),
+                    Get(isStatic ? $"ethernet{n}.address" : $"ethernet{n}.generatedAddress"),
+                    !string.Equals(Get($"ethernet{n}.startConnected"), "FALSE", StringComparison.OrdinalIgnoreCase)));
+            }
         return list;
     }
 
-    public int AddNic(string type, string? pvnId = null)
+    public int AddNic(string type, string? net = null)
     {
         var existing = Nics();
         int n = Enumerable.Range(0, 10).Where(i => existing.All(x => x.Index != i)).DefaultIfEmpty(-1).First();
@@ -120,7 +125,7 @@ public class KvFile
         RemoveWhere($"ethernet{n}.");
         Set($"ethernet{n}.present", "TRUE");
         Set($"ethernet{n}.connectionType", type);
-        if (type == "pvn") Set($"ethernet{n}.pvnID", pvnId ?? throw new ArgumentNullException(nameof(pvnId)));
+        if (type == "pvn") Set($"ethernet{n}.pvnID", net ?? throw new ArgumentNullException(nameof(net)));
         Set($"ethernet{n}.virtualDev", dev);
         Set($"ethernet{n}.addressType", "generated");
         return n;
