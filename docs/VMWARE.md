@@ -19,6 +19,8 @@
 | `ethernetN.connectionType` | `nat` / `pvn` / `bridged` (по умолчанию) / `hostonly` / `custom` |
 | `ethernetN.pvnID` | id LAN-сегмента для `pvn` |
 | `ethernetN.virtualDev` | копируется в новый адаптер |
+| `ethernetN.addressType`, `ethernetN.address`, `ethernetN.generatedAddress` | MAC: при `addressType = static` — `address`, иначе `generatedAddress` (нет — «назначится при первом включении») |
+| `ethernetN.startConnected` | `FALSE` → кабель отключён (пунктирный провод) |
 
 Пишется при добавлении адаптера (`AddNic`, первый свободный `N`; сначала удаляются все старые `ethernetN.*`):
 
@@ -62,6 +64,7 @@ ethernetN.addressType = "generated"
 | Создать диск | `vmware-vdiskmanager -c -s <N>GB -a lsilogic -t 1 <имя>.vmdk` | 120 с |
 | Зарегистрировать новую ВМ | `vmware.exe <vmx>` | — |
 | GUI запущен? | есть процесс `vmware` | — |
+| IP гостя (всплывающее окно ВМ) | `vmrun -T ws getGuestIPAddress <vmx>` — один адрес на ВМ, нужны VMware Tools | 10 с |
 
 По таймауту убивается только сам запущенный процесс (`Process.Kill()` без дерева). Если он к этому моменту уже завершился, а каналы вывода держит дочерний процесс VMware, считается его код выхода (не таймаут).
 
