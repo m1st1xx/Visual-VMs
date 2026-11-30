@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
-using System.Windows;
 using Microsoft.Win32;
 
 namespace VisualVMs;
@@ -10,7 +9,7 @@ namespace VisualVMs;
 public record CreateVmRequest(string Name, string GuestOs, string Iso, int RamMb, int Cpus, int DiskGb, Purpose Purpose);
 
 /// <summary>All talking to VMware Workstation: vmrun, vmware.exe, vdiskmanager, preferences.ini, inventory.vmls.</summary>
-public static class Vmware
+public class Vmware : IHypervisor
 {
     public static readonly string Dir =
         Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\VMware, Inc.\VMware Workstation", "InstallPath", null) is string { Length: > 0 } p
@@ -23,6 +22,11 @@ public static class Vmware
     static string InventoryPath => Path.Combine(AppData, "VMware", "inventory.vmls");
 
     const string TimedOut = "Превышено время ожидания";
+
+    public string Title => "VMware Workstation";
+    public bool Installed => File.Exists(Vmrun);
+    public string NicName(int index) => $"ethernet{index}";
+    public string SegmentWord => "LAN-сегмент";
 
     public static async Task<(bool Ok, string Out)> Run(string exe, string[] args, int timeoutMs = 30000)
     {
@@ -55,14 +59,30 @@ public static class Vmware
         return (p.ExitCode == 0, (stdout.Result + stderr.Result).Trim());
     }
 
-    static void Check((bool Ok, string Out) r)
+    internal static void Check((bool Ok, string Out) r)
     {
-        if (!r.Ok) throw new InvalidOperationException(r.Out.Length > 0 ? r.Out : "Команда VMware завершилась с ошибкой");
+        if (!r.Ok) throw new InvalidOperationException(r.Out.Length > 0 ? r.Out : "Команда завершилась с ошибкой");
     }
 
     static string Full(string path) => Path.GetFullPath(path);
 
-    public static async Task<HashSet<string>> ListRunning()
+    public Task<string?> Read(VmNode vm)
+    {
+        vm.Missing = !File.Exists(vm.Vmx);
+        vm.Name = Path.GetFileNameWithoutExtension(vm.Vmx);
+        vm.Nics = new();
+        if (vm.Missing) return Task.FromResult<string?>(null);
+        try
+        {
+            var k = KvFile.Load(vm.Vmx);
+            vm.Name = DisplayName(vm.Vmx, k);
+            vm.Nics = k.Nics();
+            return Task.FromResult<string?>(null);
+        }
+        catch (Exception ex) { return Task.FromResult<string?>($"{vm.Name}: {ex.Message}"); }
+    }
+
+    public async Task<HashSet<string>> ListRunning()
     {
         var r = await Run(Vmrun, ["-T", "ws", "list"]);
         Check(r);
@@ -70,11 +90,11 @@ public static class Vmware
                 .Select(Full).ToHashSet(StringComparer.OrdinalIgnoreCase);
     }
 
-    public static async Task Start(string vmx) => Check(await Run(Vmrun, ["-T", "ws", "start", vmx, "nogui"], 120000));
+    public async Task Start(VmNode vm) => Check(await Run(Vmrun, ["-T", "ws", "start", vm.Vmx, "nogui"], 120000));
 
-    /// <summary>Soft stop; if it fails or times out, asks before a hard power-off. Returns false if the user said No.</summary>
-    public static async Task<bool> StopSoftThenHard(string vmx)
+    public async Task<bool> StopSoftThenHard(VmNode vm)
     {
+        var vmx = vm.Vmx;
         // without running Tools a soft stop only waits out its whole timeout
         var tools = await Run(Vmrun, ["-T", "ws", "checkToolsState", vmx], 10000);
         var failed = !tools.Out.Equals("running", StringComparison.OrdinalIgnoreCase)
@@ -82,8 +102,7 @@ public static class Vmware
             : SoftStopFailure(await Run(Vmrun, ["-T", "ws", "stop", vmx, "soft"], 60000));
         if (failed != null)
         {
-            if (MessageBox.Show($"{Path.GetFileNameWithoutExtension(vmx)}: {failed}. Выключить принудительно?",
-                    "Visual VMs", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return false;
+            if (!IHypervisor.AskHard(vm.Name, failed)) return false;
             Check(await Run(Vmrun, ["-T", "ws", "stop", vmx, "hard"]));
         }
         await WaitStopped(vmx);
@@ -96,7 +115,7 @@ public static class Vmware
         : soft.Out.StartsWith(TimedOut) ? "гостевая ОС ещё выключается (прошло 60 с)"
         : "мягкое выключение не удалось" + (soft.Out.Length > 0 ? ": " + soft.Out : "");
 
-    static async Task WaitStopped(string vmx)
+    async Task WaitStopped(string vmx)
     {
         for (int i = 0; i < 30; i++)
         {
@@ -108,8 +127,9 @@ public static class Vmware
 
     /// <summary>Deletes the VM files, our backup, the folder if left empty, and the library entry.
     /// Returns why the library entry could not be removed, or null.</summary>
-    public static async Task<string?> DeleteVm(string vmx)
+    public async Task<string?> DeleteVm(VmNode node)
     {
+        var vmx = node.Vmx;
         if ((await ListRunning()).Contains(Full(vmx)))
         {
             Check(await Run(Vmrun, ["-T", "ws", "stop", vmx, "hard"]));
@@ -140,19 +160,35 @@ public static class Vmware
     }
 
     // no -x: that would also power the VM on
-    public static void OpenConsole(string vmx) => Launch(vmx);
+    public Task<string?> OpenConsole(VmNode vm, bool running)
+    {
+        Launch(vm.Vmx);
+        return Task.FromResult<string?>(null);
+    }
 
-    public static bool GuiRunning => Process.GetProcessesByName("vmware").Length > 0;
+    public bool GuiRunning => Process.GetProcessesByName("vmware").Length > 0;
+
+    public async Task<GuestNet> GuestIps(VmNode vm)
+    {
+        var r = await Run(Vmrun, ["-T", "ws", "getGuestIPAddress", vm.Vmx], 10000);
+        return r.Ok ? new(null, r.Out.Trim(), new())
+            : new(r.Out.Contains("Tools", StringComparison.OrdinalIgnoreCase) || r.Out.Length == 0 ? "нет VMware Tools" : r.Out, null, new());
+    }
+
+    public VmNode NewNode(string id) => new() { Vmx = id };
 
     // ---- preferences.ini / inventory ----
 
     static KvFile? LoadPrefs() => File.Exists(PrefsPath) ? KvFile.Load(PrefsPath) : null;
 
-    public static Dictionary<string, string> Segments() => LoadPrefs()?.Segments() ?? new(StringComparer.OrdinalIgnoreCase);
+    public Task<Dictionary<string, string>> Segments(IEnumerable<VmNode> canvas) =>
+        Task.FromResult(LoadPrefs()?.Segments() ?? new(StringComparer.OrdinalIgnoreCase));
 
-    public static string DefaultVmPath() =>
+    static string VmFolder() =>
         LoadPrefs()?.Get("prefvmx.defaultVMPath") is { Length: > 0 } p ? p
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Documents", "Virtual Machines");
+
+    public Task<string> DefaultVmPath() => Task.FromResult(VmFolder());
 
     /// <summary>Copies path to path.vvm.bak once (keeps the pre-app original), then saves.</summary>
     static void SaveWithBackup(string path, KvFile k)
@@ -174,27 +210,27 @@ public static class Vmware
     static bool EditPrefs(Func<KvFile, bool> edit) => EditFile(PrefsPath, edit);
 
     /// <summary>Returns the pvnID of the named LAN segment, creating it in preferences.ini if needed.</summary>
-    public static string EnsureSegment(string name, out bool wrote)
+    public string EnsureSegment(string name, out bool wrote)
     {
         string id = "";
         wrote = EditPrefs(k => k.EnsureSegment(name, out id));
         return id;
     }
 
-    public static bool EnsureSegment(string name, string pvnId) => EditPrefs(k => k.EnsureSegment(name, pvnId));
+    public bool EnsureSegment(string name, string pvnId) => EditPrefs(k => k.EnsureSegment(name, pvnId));
 
-    public static List<(string Name, string Vmx)> ReadInventory()
+    public Task<List<(string Name, string Id)>> ReadInventory()
     {
-        if (!File.Exists(InventoryPath)) return new();
-        var k = KvFile.Load(InventoryPath);
         var list = new List<(string, string)>();
+        if (!File.Exists(InventoryPath)) return Task.FromResult(list);
+        var k = KvFile.Load(InventoryPath);
         foreach (var key in k.Keys)
         {
             var m = Regex.Match(key, @"^(vmlist\d+)\.config$", RegexOptions.IgnoreCase);
             if (!m.Success || k.Get(key) is not { Length: > 0 } vmx || !vmx.EndsWith(".vmx", StringComparison.OrdinalIgnoreCase) || !File.Exists(vmx)) continue;
             list.Add((k.Get(m.Groups[1].Value + ".DisplayName") is { Length: > 0 } n ? n : Path.GetFileNameWithoutExtension(vmx), Full(vmx)));
         }
-        return list;
+        return Task.FromResult(list);
     }
 
     // ---- VM files ----
@@ -210,34 +246,30 @@ public static class Vmware
 
     public static string DisplayName(string vmx, KvFile k) => k.Get("displayName") is { Length: > 0 } n ? n : Path.GetFileNameWithoutExtension(vmx);
 
-    /// <summary>Applies edits to several vmx at once, powering off running VMs first. Returns false if the user cancelled.</summary>
-    public static async Task<bool> ApplyAsync(List<(string Vmx, Action<KvFile> Edit)> edits)
+    public async Task<bool> ApplyAsync(List<(VmNode Vm, Action<INics> Edit)> edits)
     {
-        var paths = edits.Select(e => Full(e.Vmx)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        var names = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var vmx in paths)
+        var vms = edits.Select(e => e.Vm).DistinctBy(v => v.Id, StringComparer.OrdinalIgnoreCase).ToList();
+        foreach (var vm in vms)
         {
-            var k = KvFile.Load(vmx);
-            names[vmx] = DisplayName(vmx, k);
-            if (EditBlocker(vmx, k) is { } err) throw new InvalidOperationException($"{names[vmx]}: {err}");
+            var k = KvFile.Load(vm.Vmx);
+            if (EditBlocker(vm.Vmx, k) is { } err) throw new InvalidOperationException($"{DisplayName(vm.Vmx, k)}: {err}");
         }
         var running = await ListRunning();
-        var on = paths.Where(running.Contains).ToList();
+        var on = vms.Where(v => running.Contains(v.Id)).ToList();
         if (on.Count > 0)
         {
-            if (MessageBox.Show($"ВМ включена: {string.Join(", ", on.Select(v => names[v]))}. Выключить (мягко, при неудаче — принудительно) и применить?",
-                    "Visual VMs", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return false;
-            foreach (var vmx in on)
-                if (!await StopSoftThenHard(vmx)) return false;
+            if (!IHypervisor.ConfirmStop(on.Select(v => v.Name))) return false;
+            foreach (var vm in on)
+                if (!await StopSoftThenHard(vm)) return false;
         }
         // edit everything in memory first so a failing edit (e.g. 10 NICs) leaves all files untouched
-        var loaded = paths.Select(v => (Vmx: v, Orig: File.ReadAllBytes(v))).Select(x => (x.Vmx, x.Orig, K: KvFile.Parse(x.Orig))).ToList();
-        foreach (var (vmx, _, k) in loaded)
-            foreach (var e in edits.Where(e => Full(e.Vmx).Equals(vmx, StringComparison.OrdinalIgnoreCase))) e.Edit(k);
+        var loaded = vms.Select(v => (Vmx: Full(v.Vmx), Id: v.Id, Orig: File.ReadAllBytes(v.Vmx))).Select(x => (x.Vmx, x.Id, x.Orig, K: KvFile.Parse(x.Orig))).ToList();
+        foreach (var (_, id, _, k) in loaded)
+            foreach (var e in edits.Where(e => e.Vm.Id.Equals(id, StringComparison.OrdinalIgnoreCase))) e.Edit(k);
         var saved = new List<(string Vmx, byte[] Orig)>();
         try
         {
-            foreach (var (vmx, orig, k) in loaded)
+            foreach (var (vmx, _, orig, k) in loaded)
             {
                 SaveWithBackup(vmx, k);
                 saved.Add((vmx, orig));
@@ -250,7 +282,7 @@ public static class Vmware
             foreach (var (vmx, orig) in saved)
                 try { File.WriteAllBytes(vmx, orig); }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { notRestored.Add(vmx); }
-            foreach (var (vmx, _, _) in loaded)
+            foreach (var (vmx, _, _, _) in loaded)
                 try { File.Delete(vmx + ".tmp"); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
             if (notRestored.Count > 0)
                 throw new InvalidOperationException($"{error.Message}\n\nНе удалось вернуть исходный текст:{string.Join(", ", notRestored)}", error);
@@ -273,10 +305,10 @@ public static class Vmware
         return null;
     }
 
-    /// <summary>Creates folder, disk and vmx, then opens it in Workstation (which registers it). Returns the vmx path.</summary>
-    public static async Task<string> CreateVm(CreateVmRequest r)
+    /// <summary>Creates folder, disk and vmx, then opens it in Workstation (which registers it).</summary>
+    public async Task<VmNode> CreateVm(CreateVmRequest r)
     {
-        var root = DefaultVmPath();
+        var root = VmFolder();
         if (Validate(r, root) is { } err) throw new InvalidOperationException(err);
         var dir = Path.Combine(root, r.Name);
         bool existed = Directory.Exists(dir);
@@ -319,7 +351,7 @@ public static class Vmware
             }
             k.Save(vmx);
             Launch(vmx);
-            return vmx;
+            return new VmNode { Vmx = vmx };
         }
         catch
         {
