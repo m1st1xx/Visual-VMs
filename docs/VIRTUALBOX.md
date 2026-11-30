@@ -14,7 +14,7 @@
 |----------|---------|---------|
 | Статус (каждые 3 с) | `list runningvms` → строки `"имя" {uuid}` | 30 с |
 | Список ВМ («Добавить вм») | `list vms` → `^"(.*)" \{uuid\}$`, `<inaccessible>` пропускается | 30 с |
-| Прочитать ВМ (F5, после операций) | `showvminfo <uuid> --machinereadable` | 30 с |
+| Прочитать ВМ (F5, после операций) | `showvminfo <uuid> --machinereadable`; если он упал — `list vms` (один раз на все ВМ одного чтения, кэш 5 с, `Vbox.ListedName`): UUID указан как `<inaccessible>` → ВМ «недоступна», UUID нет в списке → «не найдена», иначе — ошибка `showvminfo` в строке состояния | 30 с |
 | Имена сегментов | `list intnets` → `Name: …` (включая сети выключенных ВМ и стандартную `intnet`) + intnet ВМ схемы | 30 с |
 | Папка для новых ВМ | `list systemproperties` → `Default machine folder:` (иначе `%USERPROFILE%\VirtualBox VMs`) | 30 с |
 | Включить | `startvm <uuid> --type headless` | 120 с |
@@ -49,7 +49,7 @@ nic3="none"   … nic8="none"
 | `name` | имя на схеме |
 | `CfgFile` | путь к `.vbox` (пишется в `"vmx"` схемы) |
 | `VMState` | `saved` / `aborted-saved` → сеть не меняется: «ВМ в сохранённом состоянии — запустите и выключите её в VirtualBox»; на схеме жёлтая точка (#FFB300) и «сохранена» во всплывающем окне (до F5; как только ВМ видна в `list runningvms`, отметка снимается) |
-| `name` = `<inaccessible>` | недоступная ВМ (нет/битый `.vbox`; ключа `accessible` в выводе нет) → ВМ «не найдена», как и ошибка `Could not find a registered machine`; `accessible="no"` тоже учитывается (`Vbox.Inaccessible`) |
+| `name` = `<inaccessible>` | на всякий случай (`Vbox.Inaccessible`, также `accessible="no"`). VirtualBox 7.2.22 для недоступной ВМ (папку переименовали, VBoxSVC перезапущен) так **не пишет**: `showvminfo` завершается с кодом 1, stdout пуст, в stderr `The object functionality is limited … E_ACCESSDENIED (0x80070005) … LockMachine`; а `list vms` выводит `"<inaccessible>" {uuid}`. Поэтому решение — по `list vms` (см. «Прочитать ВМ»). Недоступная ВМ: красная точка, «недоступна» и «ВМ недоступна (файлы ВМ перемещены или удалены)» во всплывающем окне, адаптеры очищаются (старые провода не рисуются) |
 | `nicN` (ровно `^nic\d+$`, по возрастанию N) | тип адаптера; `none` — слота нет |
 | `intnetN`, `nat-networkN`, `bridgeadapterN`, `hostonlyadapterN` | сеть адаптера |
 | `macaddressN` | MAC (всплывающее окно, проверка совпадений) |
@@ -92,7 +92,7 @@ nic3="none"   … nic8="none"
 4. `storagectl <uuid> --name SATA --add sata --controller IntelAhci --portcount 2 --bootable on`
 5. `storageattach <uuid> --storagectl SATA --port 0 --device 0 --type hdd --medium <vdi>`
 6. `storageattach <uuid> --storagectl SATA --port 1 --device 0 --type dvddrive --medium <iso>`
-7. Ошибка на любом шаге (включая 1) → (без потери исходной ошибки) `unregistervm <uuid> --delete`, `closemedium disk <vdi> --delete` (если файл остался), удаление папки ВМ — только если в ней не осталось ни одного файла (пустые подпапки вроде `Logs` допустимы) и это не папка `<имя>`, существовавшая до создания (`Vbox.RollbackDeletes`). Проверено в песочнице: битый ISO → `storageattach` падает → откат.
+7. Ошибка на любом шаге (включая 1) → (без потери исходной ошибки) `unregistervm <uuid> --delete`, `closemedium disk <vdi> --delete` (если файл остался), удаление папки ВМ — только если в ней не осталось ни одного файла (пустые подпапки вроде `Logs` допустимы) и это не папка `<имя>`, существовавшая до создания (`Vbox.RollbackDeletes`). Если пустая папка `<имя>` была до создания, `unregistervm --delete` её удаляет — откат создаёт её заново. Проверено в песочнице: битый ISO → `storageattach` падает → откат.
 
 Типы ОС: Debian → `Debian_64`, Ubuntu → `Ubuntu_64`, Другой Linux → `Linux_64`, Windows 10 → `Windows10_64`, Windows 11 → `Windows11_64`, Windows Server → `Windows2019_64`, Другая → `Other_64`.
 
@@ -115,3 +115,4 @@ nic3="none"   … nic8="none"
 - Пока открыто окно ВМ или её настроек в VirtualBox, `modifyvm` может упасть с `already locked` — программа подсказывает закрыть окно.
 - Старые сборки программы (1.0.0) открывают схему VirtualBox пустой: они не знают `uuid` и отбрасывают ВМ без пути к `.vmx`.
 - Bridged / host-only / NAT network создаются только в VirtualBox; NAT network рисуется проводом к «Интернету».
+- После отката неудачного соединения VirtualBox оставляет имя внутренней сети на отключённом адаптере (`--nicN none` не стирает `intnetN`), и `list intnets` продолжает его выводить. Поэтому следующая попытка соединить те же ВМ получает имя `<a>-<b>-2` (`Topology.FreeSegmentName`). Работе это не мешает; код это не исправляет.
