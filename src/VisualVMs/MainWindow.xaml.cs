@@ -20,6 +20,9 @@ public partial class MainWindow : Window
     const string Working = "Выполняется…";
     const string VmxGuiWarning ="VMware Workstation открыт — закройте вкладку ВМ, иначе VMware может перезаписать изменения сети";
 
+    static readonly Vmware VmwareHv = new();
+    static readonly Vbox VboxHv = new();
+
     Scheme scheme = new();
     string? path;
     bool dirty, busy, polling;
@@ -27,6 +30,10 @@ public partial class MainWindow : Window
     Dictionary<string, string> segments = new();
     HashSet<string> running = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<VmNode, Ellipse> dots = new();
+    Dictionary<string, List<(VmNode Vm, Nic Nic)>> dupes = new();
+    // guest IPs by VM id, refreshed when the popup opens and the entry is older than 10 s
+    readonly Dictionary<string, (DateTime At, Task<GuestNet> T)> ips = new();
+    AppSettings settings;
 
     Mode mode;
     object? cableFrom, drag;
@@ -35,21 +42,31 @@ public partial class MainWindow : Window
     Vector dragOffset;
     bool dragMoved;
 
+    IHypervisor Hv => scheme.Platform == Platform.VirtualBox ? VboxHv : VmwareHv;
+
     public MainWindow()
     {
         InitializeComponent();
-        Loaded += (_, _) =>
+        settings = AppSettings.Load();
+        LabelsItem.IsChecked = settings.AdapterLabels;
+        Loaded += async (_, _) =>
         {
             // a broken last scheme must not crash every start: fall back to a new one
             try
             {
                 var last = File.Exists(LastPath) ? File.ReadAllText(LastPath).Trim() : "";
-                if (File.Exists(last)) OpenScheme(last, startup: true); else Resync();
+                if (File.Exists(last)) await OpenScheme(last, startup: true);
+                else
+                {
+                    scheme = DefaultScheme();
+                    UpdateTitle();
+                    await Resync();
+                }
             }
             catch (Exception ex)
             {
-                (scheme, path, dirty) = (new(), null, false);
-                Resync();
+                (scheme, path, dirty) = (DefaultScheme(), null, false);
+                await Resync();
                 Status.Text = "Не удалось открыть последнюю схему: " + ex.Message;
             }
             UpdateTitle();
@@ -60,31 +77,45 @@ public partial class MainWindow : Window
         };
     }
 
+    /// <summary>VMware if installed, else VirtualBox if installed, else VMware.</summary>
+    static Scheme DefaultScheme() => new() { Platform = !VmwareHv.Installed && VboxHv.Installed ? Platform.VirtualBox : Platform.Vmware };
+
     // ---- state / drawing ----
 
-    void UpdateTitle() => Title = $"Visual VMs — {(path == null ? "Новая схема" : IOPath.GetFileName(path))}{(dirty ? " *" : "")}";
+    void UpdateTitle() => Title = $"Visual VMs — {Hv.Title} — {(path == null ? "Новая схема" : IOPath.GetFileName(path))}{(dirty ? " *" : "")}";
 
     void MarkDirty() { dirty = true; UpdateTitle(); }
 
-    /// <summary>Re-reads every vmx and preferences.ini, rebuilds edges, redraws. vmx files are the only source of truth for links.</summary>
-    void Resync()
+    /// <summary>Re-reads every VM and the segment names, rebuilds edges, redraws. The VMs' own settings are the only source of truth for links.</summary>
+    async Task Resync()
     {
-        foreach (var vm in scheme.Vms)
+        var (s, hv) = (scheme, Hv);
+        string? err = null;
+        Dictionary<string, string> segs;
+        if (!hv.Installed)
         {
-            vm.Missing = !File.Exists(vm.Vmx);
-            vm.Name = IOPath.GetFileNameWithoutExtension(vm.Vmx);
-            vm.Nics = new();
-            if (vm.Missing) continue;
-            try
+            err = $"{hv.Title} не установлен";
+            foreach (var vm in s.Vms)
             {
-                var k = KvFile.Load(vm.Vmx);
-                vm.Name = Vmware.DisplayName(vm.Vmx, k);
-                vm.Nics = k.Nics();
+                if (vm.Name == "") vm.Name = IOPath.GetFileNameWithoutExtension(vm.Vmx) is { Length: > 0 } n ? n : vm.Uuid ?? "";
+                vm.Nics = new();
             }
-            catch (Exception ex) { Status.Text = $"{vm.Name}: {ex.Message}"; }
+            segs = new();
         }
-        try { segments = Vmware.Segments(); }
-        catch (Exception ex) { segments = new(); Status.Text = "preferences.ini: " + ex.Message; }
+        else
+        {
+            var errs = await Task.WhenAll(s.Vms.Select(async vm =>
+            {
+                try { return await hv.Read(vm); }
+                catch (Exception ex) { return $"{vm.Name}: {ex.Message}"; }
+            }));
+            err = errs.LastOrDefault(e => e != null);
+            try { segs = await hv.Segments(s.Vms); }
+            catch (Exception ex) { segs = new(); err = "Список сегментов: " + ex.Message; }
+        }
+        if (s != scheme) return; // another scheme was opened meanwhile
+        segments = segs;
+        if (err != null) Status.Text = err;
         int hubs = scheme.Hubs.Count;
         edges = Topology.Infer(scheme.Vms, scheme.Hubs, segments);
         if (scheme.Hubs.Count != hubs) MarkDirty();
@@ -112,18 +143,28 @@ public partial class MainWindow : Window
     {
         Board.Children.Clear();
         dots.Clear();
+        dupes = Topology.DuplicateMacs(scheme.Vms);
+        var labels = new List<(Point From, Point To, string Text)>();
         foreach (var e in edges)
         {
             var a = Center(e.Ends[0].Vm);
             var b = e.Kind switch { EdgeKind.Nat => Center(InternetKey), EdgeKind.Direct => Center(e.Ends[1].Vm), _ => Center(e.Hub!) };
             var color = e.Kind switch { EdgeKind.Direct => "#1565C0", EdgeKind.Hub => "#2E7D32", _ => "#EF6C00" };
-            Board.Children.Add(new Line { X1 = a.X, Y1 = a.Y, X2 = b.X, Y2 = b.Y, Stroke = Hex(color), StrokeThickness = 3, IsHitTestVisible = false });
+            bool off = e.Ends.Any(x => x.Vm.Nics.FirstOrDefault(n => n.Index == x.Nic)?.Connected == false);
+            var line = new Line { X1 = a.X, Y1 = a.Y, X2 = b.X, Y2 = b.Y, Stroke = Hex(color), StrokeThickness = 3, IsHitTestVisible = false };
+            if (off) line.StrokeDashArray = new DoubleCollection { 4, 2 };
+            Board.Children.Add(line);
             // wide transparent twin makes the cable easy to click
             Board.Children.Add(new Line
             {
                 X1 = a.X, Y1 = a.Y, X2 = b.X, Y2 = b.Y, Stroke = Brushes.Transparent, StrokeThickness = 14, Tag = e, Cursor = Cursors.Hand,
-                ToolTip = e.Kind == EdgeKind.Nat ? "NAT" : e.Hub?.Name ?? Topology.SegmentName(e.PvnId!, segments),
+                ToolTip = (e.Kind == EdgeKind.Nat ? "NAT" : e.Hub?.Name ?? Topology.SegmentName(e.PvnId!, segments)) + (off ? " (кабель отключён)" : ""),
             });
+            if (settings.AdapterLabels)
+            {
+                labels.Add((a, b, Hv.NicName(e.Ends[0].Nic)));
+                if (e.Kind == EdgeKind.Direct) labels.Add((b, a, Hv.NicName(e.Ends[1].Nic)));
+            }
         }
         foreach (var h in scheme.Hubs)
             Place(new StackPanel
@@ -131,25 +172,115 @@ public partial class MainWindow : Window
                 Width = 90, Background = Brushes.Transparent, Tag = h,
                 Children = { new Ellipse { Width = 36, Height = 36, Fill = Hex("#C8E6C9"), Stroke = Hex("#2E7D32"), StrokeThickness = 2 }, Label(h.Name) },
             }, h.X, h.Y, 18);
-        Place(Node("Cloud", "#F5F5F5", "Интернет", InternetKey, null), scheme.Internet.X, scheme.Internet.Y, 24);
+        Place(Node("Cloud", "#F5F5F5", "Интернет", InternetKey), scheme.Internet.X, scheme.Internet.Y, 24);
         foreach (var vm in scheme.Vms)
         {
             var dot = new Ellipse { Width = 10, Height = 10, Stroke = Brushes.White, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top };
             dots[vm] = dot;
             var (icon, fill) = vm.Purpose switch { Purpose.Router => ("Router", "#E3F2FD"), Purpose.Server => ("Server", "#E8F5E9"), _ => ("Client", "#FFF3E0") };
-            Place(Node(icon, fill, vm.Name, vm, dot), vm.X, vm.Y, 24);
+            var el = Node(icon, fill, vm.Name, vm, dot, DupBadge(vm));
+            var tt = new ToolTip();
+            el.ToolTip = tt;
+            ToolTipService.SetInitialShowDelay(el, 300);
+            ToolTipService.SetShowDuration(el, 60000);
+            el.ToolTipOpening += (_, _) => ShowInfo(vm, tt);
+            Place(el, vm.X, vm.Y, 24);
         }
+        // on top of the icons so they stay readable
+        foreach (var (from, to, text) in labels) AdapterLabel(from, to, text);
         UpdateDots();
         if (rubber != null) Board.Children.Add(rubber);
     }
 
+    void AdapterLabel(Point from, Point to, string text)
+    {
+        var v = to - from;
+        if (v.Length < 1) return;
+        var p = from + v / v.Length * Math.Min(42, v.Length * 0.4);
+        var tb = new TextBlock { Text = text, FontSize = 10, Background = new SolidColorBrush(Color.FromArgb(200, 255, 255, 255)), IsHitTestVisible = false };
+        tb.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        Canvas.SetLeft(tb, p.X - tb.DesiredSize.Width / 2);
+        Canvas.SetTop(tb, p.Y - tb.DesiredSize.Height / 2);
+        Board.Children.Add(tb);
+    }
+
+    /// <summary>Orange "!" when an adapter of this VM shares its MAC with another adapter on the canvas.</summary>
+    Border? DupBadge(VmNode vm)
+    {
+        var hits = dupes.Where(d => d.Value.Any(x => x.Vm == vm)).ToList();
+        if (hits.Count == 0) return null;
+        return new Border
+        {
+            Width = 14, Height = 14, CornerRadius = new(7), Background = Brushes.DarkOrange,
+            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
+            Child = new TextBlock { Text = "!", Foreground = Brushes.White, FontWeight = FontWeights.Bold, FontSize = 10, HorizontalAlignment = HorizontalAlignment.Center },
+            ToolTip = string.Join("\n", hits.Select(d => $"MAC {Topology.FormatMac(d.Key)} совпадает: {string.Join(", ", d.Value.Select(x => $"{x.Vm.Name} ({Hv.NicName(x.Nic.Index)})"))}")),
+        };
+    }
+
+    void ShowInfo(VmNode vm, ToolTip tt)
+    {
+        bool on = !vm.Missing && running.Contains(vm.Id);
+        ips.TryGetValue(vm.Id, out var c);
+        if (on && (c.T == null || DateTime.Now - c.At > TimeSpan.FromSeconds(10)))
+        {
+            var t = Hv.GuestIps(vm);
+            c = ips[vm.Id] = (DateTime.Now, t);
+            t.ContinueWith(_ => { if (tt.IsOpen) tt.Content = BuildInfo(vm, t); }, TaskScheduler.FromCurrentSynchronizationContext());
+        }
+        tt.Content = BuildInfo(vm, on ? c.T : null);
+    }
+
+    string NicKind(Nic n) => n.Type switch
+    {
+        "pvn" => $"{Hv.SegmentWord} {Topology.SegmentName(n.Net ?? "", segments)}",
+        "nat" => "NAT",
+        "natnetwork" => $"Сеть NAT {n.Net}",
+        "bridged" => "Сетевой мост",
+        "hostonly" => "Только хост",
+        "null" => "Не подключён",
+        "custom" => "VMnet (custom)",
+        _ => n.Type,
+    };
+
+    /// <summary>Popup over a VM: state and every adapter with its network, MAC, guest IP and cable state.</summary>
+    StackPanel BuildInfo(VmNode vm, Task<GuestNet>? t)
+    {
+        bool on = !vm.Missing && running.Contains(vm.Id);
+        var net = t is { IsCompletedSuccessfully: true } ? t.Result
+            : t is { IsFaulted: true } ? new GuestNet(t.Exception!.GetBaseException().Message, null, new()) : null;
+        bool loading = t is { IsCompleted: false };
+        var head = $"{vm.Name} — {(vm.Missing ? "не найдена" : on ? "включена" : "выключена")}";
+        if (net?.SingleIp is { } single) head += $"\nIP гостя: {single} (VMware сообщает один адрес)";
+        var p = new StackPanel { Children = { new TextBlock { Text = head, FontWeight = FontWeights.Bold } } };
+        if (vm.Nics.Count == 0) p.Children.Add(new TextBlock { Text = vm.Missing ? "ВМ не найдена" : "Нет сетевых адаптеров" });
+        var why = !on ? "ВМ выключена" : net?.Note ?? "адрес не сообщён";
+        foreach (var n in vm.Nics)
+        {
+            var mac = Topology.NormMac(n.Mac);
+            var parts = new List<string> { Hv.NicName(n.Index), NicKind(n), mac != null ? "MAC " + Topology.FormatMac(mac) : "MAC назначится при первом включении" };
+            if (mac != null && net != null && net.IpByMac.TryGetValue(mac, out var ip)) parts.Add("IP " + ip);
+            else if (loading) parts.Add("IP: загрузка…");
+            else if (net?.SingleIp == null) parts.Add($"IP: неизвестно ({why})");
+            if (!n.Connected) parts.Add("кабель отключён");
+            var tb = new TextBlock { Text = string.Join(" · ", parts) };
+            if (mac != null && dupes.TryGetValue(mac, out var same))
+            {
+                tb.Text += $" (совпадает с {string.Join("; ", same.Where(x => x.Vm != vm || x.Nic != n).Select(x => $"{x.Vm.Name}, {Hv.NicName(x.Nic.Index)}"))})";
+                tb.Foreground = Brushes.Red;
+            }
+            p.Children.Add(tb);
+        }
+        return p;
+    }
+
     static TextBlock Label(string text) => new() { Text = text, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap, HorizontalAlignment = HorizontalAlignment.Center };
 
-    FrameworkElement Node(string icon, string fill, string name, object tag, Ellipse? dot)
+    FrameworkElement Node(string icon, string fill, string name, object tag, params UIElement?[] extras)
     {
         var g = new Grid { Width = 48, Height = 48 };
         g.Children.Add(new System.Windows.Shapes.Path { Data = (Geometry)FindResource(icon), Stroke = Hex("#333"), StrokeThickness = 2, Fill = Hex(fill) });
-        if (dot != null) g.Children.Add(dot);
+        foreach (var x in extras.OfType<UIElement>()) g.Children.Add(x);
         return new StackPanel { Width = 90, Background = Brushes.Transparent, Tag = tag, Children = { g, Label(name) } };
     }
 
@@ -163,20 +294,20 @@ public partial class MainWindow : Window
     void UpdateDots()
     {
         foreach (var (vm, dot) in dots)
-        {
-            bool on = !vm.Missing && running.Contains(IOPath.GetFullPath(vm.Vmx));
-            dot.Fill = vm.Missing ? Brushes.Red : on ? Brushes.LimeGreen : Brushes.Gray;
-            dot.ToolTip = vm.Missing ? "Файл не найден" : on ? "Включена" : "Выключена";
-        }
+            dot.Fill = vm.Missing ? Brushes.Red : running.Contains(vm.Id) ? Brushes.LimeGreen : Brushes.Gray;
     }
 
     async Task Poll()
     {
         if (busy || polling) return;
         polling = true;
-        try { running = await Vmware.ListRunning(); }
-        catch { running = new(StringComparer.OrdinalIgnoreCase); } // vmrun missing or failing: show everything as stopped
+        var hv = Hv;
+        HashSet<string> r;
+        try { r = await hv.ListRunning(); }
+        catch { r = new(StringComparer.OrdinalIgnoreCase); } // platform missing or failing: show everything as stopped
         finally { polling = false; }
+        if (hv != Hv) return;
+        running = r;
         UpdateDots();
     }
 
@@ -202,29 +333,45 @@ public partial class MainWindow : Window
 
     void Error(string text) => MessageBox.Show(this, text, "Visual VMs", MessageBoxButton.OK, MessageBoxImage.Warning);
 
-    /// <summary>Small modal text input built in code.</summary>
-    string? Prompt(string text)
+    /// <summary>Small modal window built in code: text, optional body, a row of buttons and "Отмена".</summary>
+    Window Dialog(string text, UIElement? body, params Button[] buttons)
     {
-        var tb = new TextBox { Margin = new(0, 6, 0, 10) };
-        var ok = new Button { Content = "OK", IsDefault = true, Width = 80 };
-        var w = new Window
+        var row = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new(0, 10, 0, 0) };
+        foreach (var b in buttons) { b.MinWidth = 80; b.Margin = new(8, 0, 0, 0); row.Children.Add(b); }
+        row.Children.Add(new Button { Content = "Отмена", IsCancel = true, Width = 80, Margin = new(8, 0, 0, 0) });
+        var panel = new StackPanel { Margin = new(12), MinWidth = 300, Children = { new TextBlock { Text = text } } };
+        if (body != null) panel.Children.Add(body);
+        panel.Children.Add(row);
+        return new Window
         {
             Title = "Visual VMs", Icon = Icon, Owner = this, SizeToContent = SizeToContent.WidthAndHeight, ResizeMode = ResizeMode.NoResize,
-            WindowStartupLocation = WindowStartupLocation.CenterOwner,
-            Content = new StackPanel
-            {
-                Margin = new(12), Width = 300,
-                Children =
-                {
-                    new TextBlock { Text = text }, tb,
-                    new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right,
-                        Children = { ok, new Button { Content = "Отмена", IsCancel = true, Width = 80, Margin = new(8, 0, 0, 0) } } },
-                },
-            },
+            WindowStartupLocation = WindowStartupLocation.CenterOwner, Content = panel,
         };
+    }
+
+    string? Prompt(string text)
+    {
+        var tb = new TextBox { Margin = new(0, 6, 0, 0), Width = 300 };
+        var ok = new Button { Content = "OK", IsDefault = true };
+        var w = Dialog(text, tb, ok);
         ok.Click += (_, _) => w.DialogResult = true;
         w.Loaded += (_, _) => tb.Focus();
         return w.ShowDialog() == true ? tb.Text.Trim() : null;
+    }
+
+    /// <summary>Index of the pressed button, or null on cancel.</summary>
+    int? Choose(string text, string[] buttons)
+    {
+        int? result = null;
+        var bs = buttons.Select((t, i) => new Button { Content = t, IsDefault = i == 0, Padding = new(10, 2, 10, 2) }).ToArray();
+        var w = Dialog(text, null, bs);
+        for (int i = 0; i < bs.Length; i++)
+        {
+            int k = i;
+            bs[i].Click += (_, _) => { result = k; w.DialogResult = true; };
+        }
+        w.ShowDialog();
+        return result;
     }
 
     // ---- interaction ----
@@ -263,7 +410,7 @@ public partial class MainWindow : Window
             case Mode.Idle when e.ClickCount == 2 && t is VmNode vm:
                 drag = null;
                 Board.ReleaseMouseCapture();
-                OpenConsole(vm);
+                await OpenConsole(vm);
                 break;
             case Mode.Idle when IsDevice(t):
                 (drag, dragStart, dragMoved, dragOffset) = (t, p, false, p - Center(t!));
@@ -323,9 +470,9 @@ public partial class MainWindow : Window
         {
             VmNode vm => new[]
             {
-                Item("Включить", () => Busy(async () => { await Vmware.Start(vm.Vmx); running.Add(IOPath.GetFullPath(vm.Vmx)); UpdateDots(); })),
-                Item("Выключить", () => Confirm($"Выключить {vm.Name}? Мягко, при неудаче — принудительно.") ? Busy(() => Vmware.StopSoftThenHard(vm.Vmx)) : Task.CompletedTask),
-                Item("Открыть консоль", () => { OpenConsole(vm); return Task.CompletedTask; }),
+                Item("Включить", () => Busy(async () => { await Hv.Start(vm); running.Add(vm.Id); UpdateDots(); })),
+                Item("Выключить", () => Confirm($"Выключить {vm.Name}? Мягко, при неудаче — принудительно.") ? Busy(() => Hv.StopSoftThenHard(vm)) : Task.CompletedTask),
+                Item("Открыть консоль", () => OpenConsole(vm)),
                 Sub("Удалить", DeleteItems(vm)),
             },
             HubNode hub => new[] { Item("Удалить сегмент", () => RemoveHub(hub)) },
@@ -339,7 +486,7 @@ public partial class MainWindow : Window
     MenuItem[] CanvasMenu() => new[]
     {
         Item("Создать вм", CreateVm),
-        Item("Добавить вм", () => { AddVms(); return Task.CompletedTask; }),
+        Item("Добавить вм", AddVms),
         Item("Удалить вм", () => { SetMode(Mode.PickDelete, "Выберите ВМ (Esc — отмена)"); return Task.CompletedTask; }),
         Sub("Сеть вм", new[]
         {
@@ -361,90 +508,102 @@ public partial class MainWindow : Window
     void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key == Key.Escape && mode != Mode.Idle) { SetMode(Mode.Idle); e.Handled = true; }
-        else if (e.Key == Key.F5 && !busy) { Resync(); e.Handled = true; }
+        else if (e.Key == Key.F5 && !busy) { _ = Resync(); e.Handled = true; }
     }
 
     // ---- actions ----
 
-    void OpenConsole(VmNode vm)
+    async Task OpenConsole(VmNode vm)
     {
-        try { Vmware.OpenConsole(vm.Vmx); }
-        catch (Exception ex) { Error(ex.Message); }
+        bool on = running.Contains(vm.Id);
+        // VirtualBox can only show a VM window by starting the VM
+        if (scheme.Platform == Platform.VirtualBox && !on && !Confirm("ВМ выключена. Включить и открыть окно?")) return;
+        await Busy(async () => { if (await Hv.OpenConsole(vm, on) is { } note) Status.Text = note; });
     }
 
     async Task CreateVm()
     {
-        var d = new CreateVmWindow { Owner = this };
+        var (s, hv, at) = (scheme, Hv, menuPoint);
+        string root;
+        try { root = await hv.DefaultVmPath(); }
+        catch (Exception ex) { Error($"Не удалось узнать папку ВМ {hv.Title}: " + ex.Message); return; }
+        if (s != scheme) return;
+        var d = new CreateVmWindow(s.Platform, root) { Owner = this };
         if (d.ShowDialog() != true) return;
-        var (r, at) = (d.Request!, menuPoint);
+        var r = d.Request!;
         await Busy(async () =>
         {
-            var vm = new VmNode { Vmx = await Vmware.CreateVm(r), Purpose = r.Purpose };
+            var vm = await hv.CreateVm(r);
+            vm.Purpose = r.Purpose;
             SetCenter(vm, at);
-            scheme.Vms.Add(vm);
+            s.Vms.Add(vm);
             MarkDirty();
+            if (s.Platform == Platform.VirtualBox) Status.Text = "ВМ создана. Двойной щелчок — включить и открыть окно";
         });
-        Resync();
+        await Resync();
     }
 
-    void AddVms()
+    async Task AddVms()
     {
-        var have = scheme.Vms.Select(v => IOPath.GetFullPath(v.Vmx)).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        List<(string Name, string Vmx)> list;
-        try { list = Vmware.ReadInventory().Where(x => !have.Contains(x.Vmx)).DistinctBy(x => x.Vmx, StringComparer.OrdinalIgnoreCase).ToList(); }
-        catch (Exception ex) { Error("Не удалось прочитать список ВМ VMware: " + ex.Message); return; }
-        if (list.Count == 0) { Error("В VMware нет ВМ, которых ещё нет на схеме"); return; }
+        var (s, hv, at) = (scheme, Hv, menuPoint);
+        var have = s.Vms.Select(v => v.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        List<(string Name, string Id)> list;
+        try { list = (await hv.ReadInventory()).Where(x => !have.Contains(x.Id)).DistinctBy(x => x.Id, StringComparer.OrdinalIgnoreCase).ToList(); }
+        catch (Exception ex) { Error($"Не удалось прочитать список ВМ {hv.Title}: " + ex.Message); return; }
+        if (s != scheme) return;
+        if (list.Count == 0) { Error($"В {hv.Title} нет ВМ, которых ещё нет на схеме"); return; }
         var d = new AddVmsWindow(list) { Owner = this };
         if (d.ShowDialog() != true) return;
         int cols = (int)Math.Ceiling(Math.Sqrt(d.Result.Count));
         for (int i = 0; i < d.Result.Count; i++)
         {
-            var vm = new VmNode { Vmx = d.Result[i].Vmx, Purpose = d.Result[i].Purpose };
-            SetCenter(vm, new(menuPoint.X + i % cols * 140, menuPoint.Y + i / cols * 140));
-            scheme.Vms.Add(vm);
+            var vm = hv.NewNode(d.Result[i].Id);
+            vm.Purpose = d.Result[i].Purpose;
+            SetCenter(vm, new(at.X + i % cols * 140, at.Y + i / cols * 140));
+            s.Vms.Add(vm);
         }
         MarkDirty();
-        Resync();
+        await Resync();
     }
 
     MenuItem[] DeleteItems(VmNode vm) => new[]
     {
-        Item("Убрать со схемы", () =>
+        Item("Убрать со схемы", async () =>
         {
-            if (Confirm($"Убрать {vm.Name} со схемы? ВМ останется в VMware.")) { scheme.Vms.Remove(vm); MarkDirty(); Resync(); }
-            return Task.CompletedTask;
+            if (!Confirm($"Убрать {vm.Name} со схемы? ВМ останется в {Hv.Title}.")) return;
+            scheme.Vms.Remove(vm);
+            MarkDirty();
+            await Resync();
         }),
         Item("Удалить с диска", async () =>
         {
             if (!Confirm($"Удалить {vm.Name} с диска безвозвратно? Включённая ВМ будет выключена.")) return;
             await Busy(async () =>
             {
-                string? left;
-                try { left = await Vmware.DeleteVm(vm.Vmx); }
-                catch (Exception ex) { throw new InvalidOperationException(ex.Message + "\n\nВозможно, ВМ открыта во вкладке VMware — закройте вкладку и повторите."); }
+                var left = await Hv.DeleteVm(vm);
                 scheme.Vms.Remove(vm);
                 MarkDirty();
-                if (left != null) Status.Text = $"Удалите «{vm.Name}» из библиотеки VMware вручную ({left})";
+                if (left != null) Status.Text = $"Удалите «{vm.Name}» из библиотеки {Hv.Title} вручную ({left})";
             });
-            Resync();
+            await Resync();
         }),
     };
 
-    /// <summary>LAN segment id by name; warns when the Workstation GUI may overwrite preferences.ini.</summary>
+    /// <summary>Segment key by name; warns when the Workstation GUI may overwrite preferences.ini.</summary>
     string EnsureSegment(string name)
     {
-        bool gui = Vmware.GuiRunning;
-        var id = Vmware.EnsureSegment(name, out bool wrote);
+        bool gui = Hv.GuiRunning;
+        var id = Hv.EnsureSegment(name, out bool wrote);
         if (wrote && gui) Status.Text = GuiWarning;
         return id;
     }
 
     /// <summary>Returns false if the user cancelled.</summary>
-    async Task<bool> Apply(List<(string Vmx, Action<KvFile> Edit)> edits)
+    async Task<bool> Apply(List<(VmNode Vm, Action<INics> Edit)> edits)
     {
-        bool gui = Vmware.GuiRunning, ok;
-        try { ok = await Vmware.ApplyAsync(edits); }
-        finally { Resync(); }
+        bool gui = Hv.GuiRunning, ok;
+        try { ok = await Hv.ApplyAsync(edits); }
+        finally { await Resync(); }
         if (ok && gui) Status.Text = (Status.Text is "" or Working ? "" : Status.Text + ". ") + VmxGuiWarning;
         return ok;
     }
@@ -454,31 +613,31 @@ public partial class MainWindow : Window
         if (a == b || (a is not VmNode && b is not VmNode)) { Status.Text = "Нельзя соединить — выберите другое устройство (Esc — отмена)"; return; }
         var vm = a as VmNode ?? (VmNode)b;
         var other = a is VmNode ? b : a;
-        if (vm.Missing || other is VmNode { Missing: true }) { Status.Text = "Нельзя соединить: файл ВМ не найден (Esc — отмена)"; return; }
+        if (vm.Missing || other is VmNode { Missing: true }) { Status.Text = "Нельзя соединить: ВМ не найдена (Esc — отмена)"; return; }
         SetMode(Mode.Idle);
         if (other is VmNode vm2)
         {
-            bool Pvn(Nic n) => n.Type == "pvn" && !string.IsNullOrEmpty(n.PvnId);
-            if (vm.Nics.Where(Pvn).Any(n => vm2.Nics.Where(Pvn).Any(m => string.Equals(m.PvnId, n.PvnId, StringComparison.OrdinalIgnoreCase)))) { Error("Уже соединены"); return; }
+            if (vm.Nics.Where(n => n.IsSegment).Any(n => vm2.Nics.Where(m => m.IsSegment).Any(m => string.Equals(m.Net, n.Net, StringComparison.OrdinalIgnoreCase)))) { Error("Уже соединены"); return; }
             string seg;
-            try { seg = Topology.FreeSegmentName($"{vm.Name}-{vm2.Name}", Vmware.Segments()); }
-            catch (Exception ex) { Error("preferences.ini: " + ex.Message); return; }
+            try { seg = Topology.FreeSegmentName($"{vm.Name}-{vm2.Name}", await Hv.Segments(scheme.Vms)); }
+            catch (Exception ex) { Error("Не удалось прочитать список сегментов: " + ex.Message); return; }
+            if (scheme.Platform == Platform.VirtualBox && !Vbox.IsIntnetName(seg)) { Error($"Имя сегмента слишком длинное/недопустимо: {seg}"); return; }
             if (!Confirm($"Соединить {vm.Name} и {vm2.Name} (сегмент {seg})?")) return;
             await Busy(async () =>
             {
                 var id = EnsureSegment(seg);
-                await Apply(new() { (vm.Vmx, k => k.AddNic("pvn", id)), (vm2.Vmx, k => k.AddNic("pvn", id)) });
+                await Apply(new() { (vm, k => k.AddNic("pvn", id)), (vm2, k => k.AddNic("pvn", id)) });
             });
         }
         else if (other is HubNode hub)
         {
-            if (vm.Nics.Any(n => n.Type == "pvn" && string.Equals(n.PvnId, hub.PvnId, StringComparison.OrdinalIgnoreCase))) Error("Уже подключена");
+            if (vm.Nics.Any(n => n.IsSegment && string.Equals(n.Net, hub.PvnId, StringComparison.OrdinalIgnoreCase))) Error("Уже подключена");
             else if (Confirm($"Подключить {vm.Name} к сегменту {hub.Name}?"))
-                await Busy(() => Apply(new() { (vm.Vmx, k => k.AddNic("pvn", hub.PvnId)) }));
+                await Busy(() => Apply(new() { (vm, k => k.AddNic("pvn", hub.PvnId)) }));
         }
-        else if (vm.Nics.Any(n => n.Type == "nat")) Error("Уже подключена к Интернету");
+        else if (vm.Nics.Any(n => n.IsCloud)) Error("Уже подключена к Интернету");
         else if (Confirm($"Подключить {vm.Name} к Интернету (NAT)?"))
-            await Busy(() => Apply(new() { (vm.Vmx, k => k.AddNic("nat")) }));
+            await Busy(() => Apply(new() { (vm, k => k.AddNic("nat")) }));
     }
 
     async Task RemoveEdge(Edge edge)
@@ -486,11 +645,11 @@ public partial class MainWindow : Window
         var label = edge.Kind == EdgeKind.Nat ? "NAT" : edge.Hub?.Name ?? Topology.SegmentName(edge.PvnId!, segments);
         var names = string.Join(", ", edge.Ends.Select(x => x.Vm.Name).Distinct());
         if (!Confirm($"Удалить подключение {label} ({names})?")) return;
-        await Busy(() => Apply(edge.Ends.Select(x => (x.Vm.Vmx, (Action<KvFile>)(k =>
+        await Busy(() => Apply(edge.Ends.Select(x => (x.Vm, (Action<INics>)(k =>
         {
-            // the vmx may have changed since the last refresh: never remove a different adapter
+            // the VM may have changed since the last refresh: never remove a different adapter
             var nic = k.Nics().FirstOrDefault(n => n.Index == x.Nic);
-            bool same = nic != null && (edge.Kind == EdgeKind.Nat ? nic.Type == "nat" : nic.Type == "pvn" && string.Equals(nic.PvnId, edge.PvnId, StringComparison.OrdinalIgnoreCase));
+            bool same = nic != null && (edge.Kind == EdgeKind.Nat ? nic.IsCloud : nic.IsSegment && string.Equals(nic.Net, edge.PvnId, StringComparison.OrdinalIgnoreCase));
             if (!same) throw new InvalidOperationException($"Сеть ВМ {x.Vm.Name} изменилась — нажмите F5 и повторите");
             k.RemoveNic(x.Nic);
         }))).ToList()));
@@ -498,51 +657,50 @@ public partial class MainWindow : Window
 
     async Task RemoveHub(HubNode hub)
     {
-        bool Uses(Nic n) => n.Type == "pvn" && string.Equals(n.PvnId, hub.PvnId, StringComparison.OrdinalIgnoreCase);
+        bool Uses(Nic n) => n.IsSegment && string.Equals(n.Net, hub.PvnId, StringComparison.OrdinalIgnoreCase);
         var vms = scheme.Vms.Where(v => v.Nics.Any(Uses)).ToList();
         if (!Confirm($"Удалить сегмент {hub.Name} и его адаптеры у {vms.Count} ВМ?")) return;
         await Busy(async () =>
         {
-            if (vms.Count > 0 && !await Apply(vms.Select(v => (v.Vmx, (Action<KvFile>)(k =>
+            if (vms.Count > 0 && !await Apply(vms.Select(v => (v, (Action<INics>)(k =>
                 {
                     foreach (var n in k.Nics().Where(Uses)) k.RemoveNic(n.Index);
                 }))).ToList())) return;
             scheme.Hubs.Remove(hub);
             MarkDirty();
         });
-        Resync();
+        await Resync();
     }
 
     async Task NewHub()
     {
         var name = Prompt("Имя сегмента");
         if (name == null) return;
-        if (name.Length == 0 || name.IndexOfAny(new[] { '"', '|' }) >= 0) { Error("Укажите имя сегмента без символов \" и |"); return; }
+        if (name.IndexOf('|') >= 0 || !Vbox.IsIntnetName(name)) { Error("Укажите имя сегмента до 100 символов, без символов \" и |, не начинающееся с -"); return; }
         if (scheme.Hubs.Any(h => h.Name.Equals(name, StringComparison.OrdinalIgnoreCase))) { Error("Сегмент с таким именем уже есть на схеме"); return; }
-        await Busy(() =>
+        await Busy(async () =>
         {
             var id = EnsureSegment(name);
             if (scheme.Hubs.Any(h => h.PvnId.Equals(id, StringComparison.OrdinalIgnoreCase))) throw new InvalidOperationException("Этот сегмент уже есть на схеме");
             scheme.Hubs.Add(new HubNode { Name = name, PvnId = id, X = menuPoint.X, Y = menuPoint.Y });
             MarkDirty();
-            Resync();
-            return Task.CompletedTask;
+            await Resync();
         });
     }
 
     // ---- files ----
 
-    void OpenScheme(string file, bool startup = false)
+    async Task OpenScheme(string file, bool startup = false)
     {
         try { scheme = Scheme.Load(file); }
         catch (Exception ex)
         {
-            (scheme, path, dirty) = (new(), null, false);
+            (scheme, path, dirty) = (DefaultScheme(), null, false);
             // forget the broken file so the error is not repeated on every start
             if (startup)
                 try { File.Delete(LastPath); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-            Resync();
             UpdateTitle();
+            await Resync();
             Error($"Не удалось открыть {file}: {ex.Message}");
             return;
         }
@@ -551,12 +709,12 @@ public partial class MainWindow : Window
         RememberPath();
         // self-heal: the Workstation GUI may have dropped our segment names from preferences.ini
         var none = new Dictionary<string, string>();
-        if (!Vmware.GuiRunning)
+        if (scheme.Platform == Platform.Vmware && !VmwareHv.GuiRunning)
             foreach (var h in scheme.Hubs.Where(h => h.Name != Topology.SegmentName(h.PvnId, none)))
-                try { Vmware.EnsureSegment(h.Name, h.PvnId); }
+                try { VmwareHv.EnsureSegment(h.Name, h.PvnId); }
                 catch (Exception ex) { Status.Text = "preferences.ini: " + ex.Message; }
-        Resync();
         UpdateTitle();
+        await Resync();
     }
 
     void RememberPath()
@@ -597,29 +755,41 @@ public partial class MainWindow : Window
         };
     }
 
-    void New_Click(object sender, RoutedEventArgs e)
+    async void New_Click(object sender, RoutedEventArgs e)
     {
         if (!AskSave()) return;
+        var installed = new IHypervisor[] { VmwareHv, VboxHv }.Where(h => h.Installed).ToList();
+        if (installed.Count == 0) { Error("Не найден ни VMware Workstation, ни VirtualBox"); return; }
+        var pick = installed.Count == 1 ? 0 : Choose("Платформа новой схемы (одна схема — одна платформа):", installed.Select(h => h.Title).ToArray());
+        if (pick == null) return;
         SetMode(Mode.Idle);
-        (scheme, path, dirty) = (new(), null, false);
-        Resync();
+        (scheme, path, dirty) = (new() { Platform = installed[pick.Value] == VboxHv ? Platform.VirtualBox : Platform.Vmware }, null, false);
         UpdateTitle();
+        await Resync();
     }
 
-    void Open_Click(object sender, RoutedEventArgs e)
+    async void Open_Click(object sender, RoutedEventArgs e)
     {
         if (!AskSave()) return;
         var d = new OpenFileDialog { Filter = "Схема Visual VMs (*.vvm)|*.vvm" };
         if (d.ShowDialog(this) != true) return;
         SetMode(Mode.Idle);
-        OpenScheme(d.FileName);
+        await OpenScheme(d.FileName);
     }
 
     void Save_Click(object sender, RoutedEventArgs e) => Save();
 
     void SaveAs_Click(object sender, RoutedEventArgs e) => SaveAs();
 
-    void Refresh_Click(object sender, RoutedEventArgs e) => Resync();
+    void Refresh_Click(object sender, RoutedEventArgs e) => _ = Resync();
+
+    void Labels_Click(object sender, RoutedEventArgs e)
+    {
+        settings = settings with { AdapterLabels = LabelsItem.IsChecked };
+        try { settings.Save(); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Status.Text = "Не удалось сохранить настройки: " + ex.Message; }
+        Redraw();
+    }
 
     void Window_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
     {

@@ -6,21 +6,28 @@ namespace VisualVMs;
 
 public partial class CreateVmWindow : Window
 {
-    static readonly (string Label, string GuestOs, int Ram, int Cpu, int Disk)[] Oses =
+    const string Win11 = "Windows 11";
+
+    static readonly (string Label, string Vmware, string Vbox, int Ram, int Cpu, int Disk)[] Oses =
     {
-        ("Debian", "debian13-64", 2048, 2, 20),
-        ("Ubuntu", "ubuntu-64", 2048, 2, 20),
-        ("Другой Linux 64-бит", "other6xlinux-64", 2048, 2, 20),
-        ("Windows 10", "windows9-64", 4096, 2, 60),
-        ("Windows 11", "windows11-64", 4096, 2, 64),
-        ("Windows Server", "windows2019srv-64", 4096, 2, 60),
-        ("Другая", "other-64", 1024, 1, 16),
+        ("Debian", "debian13-64", "Debian_64", 2048, 2, 20),
+        ("Ubuntu", "ubuntu-64", "Ubuntu_64", 2048, 2, 20),
+        ("Другой Linux 64-бит", "other6xlinux-64", "Linux_64", 2048, 2, 20),
+        ("Windows 10", "windows9-64", "Windows10_64", 4096, 2, 60),
+        (Win11, "windows11-64", "Windows11_64", 4096, 2, 64),
+        ("Windows Server", "windows2019srv-64", "Windows2019_64", 4096, 2, 60),
+        ("Другая", "other-64", "Other_64", 1024, 1, 16),
     };
+
+    readonly Platform platform;
+    readonly string root;
 
     public CreateVmRequest? Request { get; private set; }
 
-    public CreateVmWindow()
+    /// <param name="root">The platform's folder for new VMs (checked for a clashing VM folder).</param>
+    public CreateVmWindow(Platform platform, string root)
     {
+        (this.platform, this.root) = (platform, root);
         InitializeComponent();
         OsBox.ItemsSource = Oses.Select(o => o.Label);
         OsBox.SelectedIndex = 0;
@@ -31,7 +38,7 @@ public partial class CreateVmWindow : Window
     {
         var o = Oses[OsBox.SelectedIndex];
         (RamBox.Text, CpuBox.Text, DiskBox.Text) = (o.Ram.ToString(), o.Cpu.ToString(), o.Disk.ToString());
-        Win11Hint.Visibility = o.GuestOs == "windows11-64" ? Visibility.Visible : Visibility.Collapsed;
+        Win11Hint.Visibility = o.Label == Win11 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     void Browse_Click(object sender, RoutedEventArgs e)
@@ -47,8 +54,9 @@ public partial class CreateVmWindow : Window
             MessageBox.Show(this, "ОЗУ, ядра и диск — целые числа", Title, MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
-        var r = new CreateVmRequest(NameBox.Text, Oses[OsBox.SelectedIndex].GuestOs, IsoBox.Text.Trim().Trim('"'), ram, cpu, disk, (Purpose)PurposeBox.SelectedIndex);
-        if (Vmware.Validate(r, Vmware.DefaultVmPath()) is { } err)
+        var o = Oses[OsBox.SelectedIndex];
+        var r = new CreateVmRequest(NameBox.Text, platform == Platform.VirtualBox ? o.Vbox : o.Vmware, IsoBox.Text.Trim().Trim('"'), ram, cpu, disk, (Purpose)PurposeBox.SelectedIndex);
+        if (Vmware.Validate(r, root) is { } err)
         {
             MessageBox.Show(this, err, Title, MessageBoxButton.OK, MessageBoxImage.Warning);
             return;

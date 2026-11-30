@@ -19,7 +19,7 @@
                     </DataGridTemplateColumn.CellTemplate>
                 </DataGridTemplateColumn>
                 <DataGridTextColumn Header="Имя" Binding="{Binding Name}" IsReadOnly="True" Width="160"/>
-                <DataGridTextColumn Header="Путь" Binding="{Binding Vmx}" IsReadOnly="True" Width="*"/>
+                <DataGridTextColumn Header="Путь / UUID" Binding="{Binding Id}" IsReadOnly="True" Width="*"/>
                 <DataGridTemplateColumn Header="Предназначение" Width="140">
                     <DataGridTemplateColumn.CellTemplate>
                         <DataTemplate>

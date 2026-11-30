@@ -17,6 +17,9 @@
                 <MenuItem Header="Сохранить" Click="Save_Click"/>
                 <MenuItem Header="Сохранить как…" Click="SaveAs_Click"/>
             </MenuItem>
+            <MenuItem Header="_Вид">
+                <MenuItem x:Name="LabelsItem" Header="Подписи адаптеров" IsCheckable="True" Click="Labels_Click"/>
+            </MenuItem>
             <MenuItem Header="Обновить (F5)" Click="Refresh_Click"/>
         </Menu>
         <StatusBar DockPanel.Dock="Bottom">
