@@ -590,6 +590,17 @@ public class VboxTests
     }
 
     [Fact]
+    public void VboxNicsUndoOfRealVbox7222NoneSlot()
+    {
+        // real VirtualBox 7.2.22 showvminfo: a "none" slot prints only nicN, no nictypeN / cableconnectedN
+        var n = new VboxNics(Vbox.ParseInfo("macaddress1=\"0800273F7623\"\ncableconnected1=\"on\"\nnic1=\"nat\"\nnictype1=\"82540EM\"\nnic2=\"none\"\nnic3=\"none\"\n"));
+        Assert.Equal(2, n.AddNic("pvn", "lab 1-Тест 2"));
+        Assert.Equal(new[] { "--nic2", "intnet", "--intnet2", "lab 1-Тест 2", "--cable-connected2", "on", "--nic-type2", "82540EM" }, n.Args);
+        // nothing else is known to restore: the slot goes back to none, its hidden type/cable stay as AddNic set them
+        Assert.Equal(new[] { "--nic2", "none" }, n.Undo);
+    }
+
+    [Fact]
     public void VboxValidateRejectsNamesVirtualBoxRewrites()
     {
         var root = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
