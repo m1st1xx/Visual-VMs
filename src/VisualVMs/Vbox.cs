@@ -31,7 +31,7 @@ public class Vbox : IHypervisor
         return r.Out;
     }
 
-    static async Task<Dictionary<string, string>> Info(VmNode vm) => ParseInfo(await M(30000, "showvminfo", vm.Uuid!, "--machinereadable"));
+    static async Task<Dictionary<string, string>> Info(string uuid) => ParseInfo(await M(30000, "showvminfo", uuid, "--machinereadable"));
 
     // ---- pure parsers ----
 
@@ -54,9 +54,7 @@ public class Vbox : IHypervisor
     public static List<Nic> ParseNics(Dictionary<string, string> info)
     {
         var list = new List<Nic>();
-        var slots = info.Keys.Select(k => Regex.Match(k, @"^nic(\d+)$")).Where(m => m.Success && int.TryParse(m.Groups[1].Value, out _))
-                        .Select(m => int.Parse(m.Groups[1].Value)).Order();
-        foreach (var i in slots)
+        foreach (var i in Slots(info))
         {
             string? G(string key) => info.GetValueOrDefault(key + i);
             var t = info[$"nic{i}"];
@@ -76,10 +74,14 @@ public class Vbox : IHypervisor
         return list;
     }
 
+    /// <summary>Adapter slot numbers (keys exactly nicN), ascending.</summary>
+    public static IEnumerable<int> Slots(Dictionary<string, string> info) =>
+        info.Keys.Select(k => Regex.Match(k, @"^nic(\d+)$")).Where(m => m.Success && int.TryParse(m.Groups[1].Value, out _))
+            .Select(m => int.Parse(m.Groups[1].Value)).Order();
+
     /// <summary>list runningvms → lower-case UUIDs.</summary>
     public static HashSet<string> ParseRunning(string text) =>
-        Regex.Matches(text, @"\{([0-9a-fA-F-]{36})\}\s*$", RegexOptions.Multiline).Select(m => m.Groups[1].Value.ToLowerInvariant())
-             .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        Regex.Matches(text, @"\{([0-9a-fA-F-]{36})\}\s*$", RegexOptions.Multiline).Select(m => m.Groups[1].Value.ToLowerInvariant()).ToHashSet();
 
     /// <summary>list vms → (name, lower-case UUID); inaccessible VMs skipped.</summary>
     public static List<(string Name, string Id)> ParseVms(string text) =>
@@ -122,8 +124,28 @@ public class Vbox : IHypervisor
     public static bool IsIntnetName(string? s) =>
         !string.IsNullOrWhiteSpace(s) && s.Length <= 100 && s[0] != '-' && KvFile.IsSafeValue(s) && !s.Any(char.IsControl);
 
+    /// <summary>An inaccessible VM (settings file missing/broken) reports name="&lt;inaccessible&gt;".</summary>
+    public static bool Inaccessible(Dictionary<string, string> info) =>
+        info.GetValueOrDefault("name") == "<inaccessible>" || info.GetValueOrDefault("accessible") == "no";
+
+    public static bool IsSaved(Dictionary<string, string> info) => info.GetValueOrDefault("VMState") is "saved" or "aborted-saved";
+
+    /// <summary>VirtualBox rewrites a machine folder/file name outside this set (sanitiseMachineFilename), so such names are refused.</summary>
+    public static string? Validate(CreateVmRequest r, string root) =>
+        r.Name.Length > 0 && (r.Name[0] is '.' or '-' || !r.Name.All(c => c is ' ' or '(' or ')' or '-' or '.' or '_' or (>= '0' and <= '9')
+                                                                          or (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= ' ' and <= '힯')))
+            ? "Для VirtualBox имя может содержать только буквы, цифры, пробел, ( ) - . _ и не может начинаться с . или -"
+            : Vmware.Validate(r, root);
+
+    /// <summary>Create rollback: delete the VM folder only if createvm made it (it is not the pre-existing <paramref name="keep"/>)
+    /// and no file is left in it after unregistervm --delete (empty subfolders such as Logs are fine).</summary>
+    public static bool RollbackDeletes(string? dir, string? keep) =>
+        dir != null && Directory.Exists(dir)
+        && !(keep != null && string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(dir)), Path.TrimEndingDirectorySeparator(Path.GetFullPath(keep)), StringComparison.OrdinalIgnoreCase))
+        && !Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories).Any();
+
     public static string? Blocker(Dictionary<string, string> info) =>
-        info.GetValueOrDefault("VMState") is "saved" or "aborted-saved" ? "ВМ в сохранённом состоянии — запустите и выключите её в VirtualBox" : null;
+        IsSaved(info) ? "ВМ в сохранённом состоянии — запустите и выключите её в VirtualBox" : null;
 
     // ---- IHypervisor ----
 
@@ -134,12 +156,12 @@ public class Vbox : IHypervisor
         var info = r.Ok ? ParseInfo(r.Out) : null;
         if (info == null && !r.Out.Contains("Could not find a registered machine", StringComparison.OrdinalIgnoreCase))
             return $"{vm.Name}: {(r.Out.Length > 0 ? r.Out : "Команда завершилась с ошибкой")}";
-        if (info == null || info.GetValueOrDefault("accessible") == "no")
+        if (info == null || Inaccessible(info))
         {
-            (vm.Missing, vm.Nics) = (true, new());
+            (vm.Missing, vm.Saved, vm.Nics) = (true, false, new());
             return null;
         }
-        vm.Missing = false;
+        (vm.Missing, vm.Saved) = (false, IsSaved(info));
         if (info.GetValueOrDefault("name") is { Length: > 0 } name) vm.Name = name;
         if (info.GetValueOrDefault("CfgFile") is { Length: > 0 } cfg) vm.Vmx = cfg;
         vm.Nics = ParseNics(info);
@@ -233,14 +255,20 @@ public class Vbox : IHypervisor
     public async Task<VmNode> CreateVm(CreateVmRequest r)
     {
         var root = await DefaultVmPath();
-        if (Vmware.Validate(r, root) is { } err) throw new InvalidOperationException(err);
-        var dir = Path.Combine(root, r.Name);
-        bool existed = Directory.Exists(dir);
-        var (uuid, settings) = ParseCreate(await M(60000, "createvm", "--name", r.Name, "--ostype", r.GuestOs, "--register"));
-        if (uuid == null) throw new InvalidOperationException("VBoxManage createvm не сообщил UUID новой ВМ");
-        var vdi = Path.Combine(dir, r.Name + ".vdi");
+        if (Validate(r, root) is { } err) throw new InvalidOperationException(err);
+        // our own UUID: the rollback never depends on parsing createvm output
+        var uuid = Guid.NewGuid().ToString();
+        var guess = Path.Combine(root, r.Name);
+        bool existed = Directory.Exists(guess);
+        string? dir = null, vdi = null;
         try
         {
+            var settings = ParseCreate(await M(60000, "createvm", "--name", r.Name, "--ostype", r.GuestOs, "--register", "--uuid", uuid)).Settings;
+            if (string.IsNullOrEmpty(settings)) settings = (await Info(uuid)).GetValueOrDefault("CfgFile");
+            if (string.IsNullOrEmpty(settings)) throw new InvalidOperationException("VBoxManage не сообщил путь к файлу настроек новой ВМ");
+            // the folder VirtualBox really used (DefaultVmPath may have fallen back to a different one)
+            dir = Path.GetDirectoryName(settings)!;
+            vdi = Path.Combine(dir, r.Name + ".vdi");
             var mod = new List<string>
             {
                 "modifyvm", uuid, "--memory", r.RamMb.ToString(), "--cpus", r.Cpus.ToString(), "--ioapic", "on", "--vram", "128",
@@ -253,7 +281,7 @@ public class Vbox : IHypervisor
             await M(30000, "storagectl", uuid, "--name", "SATA", "--add", "sata", "--controller", "IntelAhci", "--portcount", "2", "--bootable", "on");
             await M(30000, "storageattach", uuid, "--storagectl", "SATA", "--port", "0", "--device", "0", "--type", "hdd", "--medium", vdi);
             await M(30000, "storageattach", uuid, "--storagectl", "SATA", "--port", "1", "--device", "0", "--type", "dvddrive", "--medium", Path.GetFullPath(r.Iso));
-            return new VmNode { Uuid = uuid, Vmx = settings ?? "" };
+            return new VmNode { Uuid = uuid, Vmx = settings };
         }
         catch
         {
@@ -261,9 +289,8 @@ public class Vbox : IHypervisor
             try
             {
                 await Vmware.Run(Manage, ["unregistervm", uuid, "--delete"], 120000);
-                if (File.Exists(vdi)) await Vmware.Run(Manage, ["closemedium", "disk", vdi, "--delete"], 60000);
-                if (Directory.Exists(dir)) Directory.Delete(dir, true);
-                if (existed) Directory.CreateDirectory(dir);
+                if (vdi != null && File.Exists(vdi)) await Vmware.Run(Manage, ["closemedium", "disk", vdi, "--delete"], 60000);
+                if (RollbackDeletes(dir, existed ? guess : null)) Directory.Delete(dir!, true);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) { }
             throw;
@@ -278,7 +305,7 @@ public class Vbox : IHypervisor
     {
         var vms = edits.Select(e => e.Vm).DistinctBy(v => v.Id).ToList();
         foreach (var vm in vms)
-            if (Blocker(await Info(vm)) is { } err) throw new InvalidOperationException($"{vm.Name}: {err}");
+            if (Blocker(await Info(vm.Uuid!)) is { } err) throw new InvalidOperationException($"{vm.Name}: {err}");
         var running = await ListRunning();
         var on = vms.Where(v => running.Contains(v.Id)).ToList();
         if (on.Count > 0)
@@ -289,7 +316,7 @@ public class Vbox : IHypervisor
         }
         // edit everything in memory first so a failing edit (all slots taken) changes nothing
         var loaded = new List<(VmNode Vm, VboxNics Nics)>();
-        foreach (var vm in vms) loaded.Add((vm, new VboxNics(await Info(vm))));
+        foreach (var vm in vms) loaded.Add((vm, new VboxNics(await Info(vm.Uuid!))));
         foreach (var (vm, n) in loaded)
             foreach (var e in edits.Where(e => e.Vm.Id == vm.Id)) e.Edit(n);
         var done = new List<(VmNode Vm, VboxNics Nics)>();
@@ -335,8 +362,7 @@ public class VboxNics : INics
 
     public List<Nic> Nics() => Vbox.ParseNics(info);
 
-    IEnumerable<int> Slots() => info.Keys.Select(k => Regex.Match(k, @"^nic(\d+)$")).Where(m => m.Success && int.TryParse(m.Groups[1].Value, out _))
-                                         .Select(m => int.Parse(m.Groups[1].Value)).Order();
+    IEnumerable<int> Slots() => Vbox.Slots(info);
 
     /// <summary>Records how to restore slot <paramref name="s"/>, once, before its first change.</summary>
     void Touch(int s)
@@ -344,13 +370,12 @@ public class VboxNics : INics
         if (undo.ContainsKey(s)) return;
         var orig = info[$"nic{s}"];
         var u = new List<string> { $"--nic{s}", orig };
-        if (orig != "none")
-        {
-            if (orig == "intnet" && info.TryGetValue($"intnet{s}", out var net)) u.AddRange([$"--intnet{s}", net]);
-            if (orig == "natnetwork" && info.TryGetValue($"nat-network{s}", out var nn)) u.AddRange([$"--nat-network{s}", nn]);
-            u.AddRange([$"--cable-connected{s}", info.GetValueOrDefault($"cableconnected{s}") ?? "on"]);
-            if (info.TryGetValue($"nictype{s}", out var t)) u.AddRange([$"--nic-type{s}", t]);
-        }
+        if (orig == "intnet" && info.TryGetValue($"intnet{s}", out var net)) u.AddRange([$"--intnet{s}", net]);
+        if (orig == "natnetwork" && info.TryGetValue($"nat-network{s}", out var nn)) u.AddRange([$"--nat-network{s}", nn]);
+        // AddNic also sets cable and adapter type, so a "none" slot restores them too when they were known
+        if (info.TryGetValue($"cableconnected{s}", out var c)) u.AddRange([$"--cable-connected{s}", c]);
+        else if (orig != "none") u.AddRange([$"--cable-connected{s}", "on"]);
+        if (info.TryGetValue($"nictype{s}", out var t)) u.AddRange([$"--nic-type{s}", t]);
         undo[s] = u;
     }
 

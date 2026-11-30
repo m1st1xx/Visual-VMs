@@ -90,11 +90,12 @@ public partial class MainWindow : Window
     async Task Resync()
     {
         var (s, hv) = (scheme, Hv);
-        string? err = null;
+        // VMware reads .vmx/preferences.ini itself, so without Workstation it still shows the cables
+        string? warn = hv.Installed ? null : $"{hv.Title} не установлен", err = null;
         Dictionary<string, string> segs;
-        if (!hv.Installed)
+        if (!hv.Installed && s.Platform == Platform.VirtualBox)
         {
-            err = $"{hv.Title} не установлен";
+            err = warn;
             foreach (var vm in s.Vms)
             {
                 if (vm.Name == "") vm.Name = IOPath.GetFileNameWithoutExtension(vm.Vmx) is { Length: > 0 } n ? n : vm.Uuid ?? "";
@@ -115,10 +116,12 @@ public partial class MainWindow : Window
         }
         if (s != scheme) return; // another scheme was opened meanwhile
         segments = segs;
-        if (err != null) Status.Text = err;
+        if ((err ?? warn) is { } msg) Status.Text = msg;
         int hubs = scheme.Hubs.Count;
+        // only after a clean read: a failed read leaves VMs without NICs and would empty every hub
+        bool pruned = err == null && Topology.PruneAutoHubs(scheme.Vms, scheme.Hubs);
         edges = Topology.Infer(scheme.Vms, scheme.Hubs, segments);
-        if (scheme.Hubs.Count != hubs) MarkDirty();
+        if (pruned || scheme.Hubs.Count != hubs) MarkDirty();
         Redraw();
     }
 
@@ -195,10 +198,18 @@ public partial class MainWindow : Window
     void AdapterLabel(Point from, Point to, string text)
     {
         var v = to - from;
-        if (v.Length < 1) return;
-        var p = from + v / v.Length * Math.Min(42, v.Length * 0.4);
+        double d = v.Length;
+        if (d < 1) return;
+        var u = v / d;
         var tb = new TextBlock { Text = text, FontSize = 10, Background = new SolidColorBrush(Color.FromArgb(200, 255, 255, 255)), IsHitTestVisible = false };
         tb.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        // half of the label's extent along the cable
+        double half = Math.Abs(u.X) * tb.DesiredSize.Width / 2 + Math.Abs(u.Y) * tb.DesiredSize.Height / 2;
+        // just outside the node (icon + name reach ~50 px from its center); a cable too short for both ends' labels gets them at 1/3 and 2/3
+        double along = 50 + half;
+        if (d < 2 * (along + half)) along = d / 3;
+        // a few px to the side so labels of near-parallel cables do not stack
+        var p = from + u * along + new Vector(-u.Y, u.X) * 8;
         Canvas.SetLeft(tb, p.X - tb.DesiredSize.Width / 2);
         Canvas.SetTop(tb, p.Y - tb.DesiredSize.Height / 2);
         Board.Children.Add(tb);
@@ -222,12 +233,10 @@ public partial class MainWindow : Window
     {
         bool on = !vm.Missing && running.Contains(vm.Id);
         ips.TryGetValue(vm.Id, out var c);
-        if (on && (c.T == null || DateTime.Now - c.At > TimeSpan.FromSeconds(10)))
-        {
-            var t = Hv.GuestIps(vm);
-            c = ips[vm.Id] = (DateTime.Now, t);
+        if (on && (c.T == null || DateTime.Now - c.At > TimeSpan.FromSeconds(10))) c = ips[vm.Id] = (DateTime.Now, Hv.GuestIps(vm));
+        // also for a request started by an older tooltip (before a Redraw), so this one never sticks on "загрузка…"
+        if (on && c.T is { IsCompleted: false } t)
             t.ContinueWith(_ => { if (tt.IsOpen) tt.Content = BuildInfo(vm, t); }, TaskScheduler.FromCurrentSynchronizationContext());
-        }
         tt.Content = BuildInfo(vm, on ? c.T : null);
     }
 
@@ -250,7 +259,7 @@ public partial class MainWindow : Window
         var net = t is { IsCompletedSuccessfully: true } ? t.Result
             : t is { IsFaulted: true } ? new GuestNet(t.Exception!.GetBaseException().Message, null, new()) : null;
         bool loading = t is { IsCompleted: false };
-        var head = $"{vm.Name} — {(vm.Missing ? "не найдена" : on ? "включена" : "выключена")}";
+        var head = $"{vm.Name} — {(vm.Missing ? "не найдена" : on ? "включена" : vm.Saved ? "сохранена" : "выключена")}";
         if (net?.SingleIp is { } single) head += $"\nIP гостя: {single} (VMware сообщает один адрес)";
         var p = new StackPanel { Children = { new TextBlock { Text = head, FontWeight = FontWeights.Bold } } };
         if (vm.Nics.Count == 0) p.Children.Add(new TextBlock { Text = vm.Missing ? "ВМ не найдена" : "Нет сетевых адаптеров" });
@@ -294,7 +303,11 @@ public partial class MainWindow : Window
     void UpdateDots()
     {
         foreach (var (vm, dot) in dots)
-            dot.Fill = vm.Missing ? Brushes.Red : running.Contains(vm.Id) ? Brushes.LimeGreen : Brushes.Gray;
+        {
+            // starting a saved VM restores and discards its saved state
+            if (running.Contains(vm.Id)) vm.Saved = false;
+            dot.Fill = vm.Missing ? Brushes.Red : running.Contains(vm.Id) ? Brushes.LimeGreen : vm.Saved ? Hex("#FFB300") : Brushes.Gray;
+        }
     }
 
     async Task Poll()
@@ -314,6 +327,8 @@ public partial class MainWindow : Window
     async Task Busy(Func<Task> work)
     {
         if (busy) return;
+        // every hypervisor command runs in here; reading the scheme does not
+        if (!Hv.Installed) { Error($"{Hv.Title} не установлен — действие недоступно"); return; }
         busy = true;
         MainMenu.IsEnabled = Board.IsEnabled = false;
         Cursor = Cursors.Wait;
@@ -524,6 +539,7 @@ public partial class MainWindow : Window
     async Task CreateVm()
     {
         var (s, hv, at) = (scheme, Hv, menuPoint);
+        if (!hv.Installed) { Error($"{hv.Title} не установлен — действие недоступно"); return; }
         string root;
         try { root = await hv.DefaultVmPath(); }
         catch (Exception ex) { Error($"Не удалось узнать папку ВМ {hv.Title}: " + ex.Message); return; }
@@ -577,7 +593,8 @@ public partial class MainWindow : Window
         }),
         Item("Удалить с диска", async () =>
         {
-            if (!Confirm($"Удалить {vm.Name} с диска безвозвратно? Включённая ВМ будет выключена.")) return;
+            var disks = scheme.Platform == Platform.VirtualBox ? " вместе с подключёнными дисками (даже общими с другими ВМ)" : "";
+            if (!Confirm($"Удалить {vm.Name} с диска{disks} безвозвратно? Включённая ВМ будет выключена.")) return;
             await Busy(async () =>
             {
                 var left = await Hv.DeleteVm(vm);
@@ -759,11 +776,11 @@ public partial class MainWindow : Window
     {
         if (!AskSave()) return;
         var installed = new IHypervisor[] { VmwareHv, VboxHv }.Where(h => h.Installed).ToList();
-        if (installed.Count == 0) { Error("Не найден ни VMware Workstation, ни VirtualBox"); return; }
-        var pick = installed.Count == 1 ? 0 : Choose("Платформа новой схемы (одна схема — одна платформа):", installed.Select(h => h.Title).ToArray());
+        // neither found: a VMware scheme still shows existing .vmx files; Resync puts "не установлен" in the status bar
+        var pick = installed.Count <= 1 ? 0 : Choose("Платформа новой схемы (одна схема — одна платформа):", installed.Select(h => h.Title).ToArray());
         if (pick == null) return;
         SetMode(Mode.Idle);
-        (scheme, path, dirty) = (new() { Platform = installed[pick.Value] == VboxHv ? Platform.VirtualBox : Platform.Vmware }, null, false);
+        (scheme, path, dirty) = (new() { Platform = installed.Count > 0 && installed[pick.Value] == VboxHv ? Platform.VirtualBox : Platform.Vmware }, null, false);
         UpdateTitle();
         await Resync();
     }

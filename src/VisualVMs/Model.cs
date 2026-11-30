@@ -32,6 +32,8 @@ public class VmNode
     [JsonIgnore] public string Name { get; set; } = "";
     [JsonIgnore] public List<Nic> Nics { get; set; } = new();
     [JsonIgnore] public bool Missing { get; set; }
+    /// <summary>VirtualBox saved / aborted-saved state, as of the last read.</summary>
+    [JsonIgnore] public bool Saved { get; set; }
     [JsonIgnore] public string Id => Uuid ?? Path.GetFullPath(Vmx);
 }
 
@@ -42,6 +44,8 @@ public class HubNode
     public string PvnId { get; set; } = "";
     public double X { get; set; }
     public double Y { get; set; }
+    /// <summary>Created by Topology.Infer (not by the user): dropped once no adapter uses it.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public bool Auto { get; set; }
 }
 
 public class Scheme
@@ -81,6 +85,7 @@ public class Scheme
             v.Uuid = vbox ? Guid.Parse(v.Uuid!).ToString() : null;
             if (vbox && !IsLocalFile(v.Vmx, ".vbox")) v.Vmx = "";
         }
+        s.Vms = s.Vms.DistinctBy(v => v.Id, StringComparer.OrdinalIgnoreCase).ToList();
         s.Hubs = (s.Hubs ?? new()).Where(h => h != null && !string.IsNullOrEmpty(h.Name) && KvFile.IsSafeValue(h.Name)
                                               && (vbox ? Vbox.IsIntnetName(h.PvnId) : KvFile.IsPvnId(h.PvnId))).ToList();
         return s;
@@ -155,12 +160,19 @@ public static class Topology
             if (hub == null)
             {
                 var members = ends.Select(e => e.Vm).Distinct().ToList();
-                hub = new HubNode { Name = SegmentName(g.Key, segments), PvnId = g.Key, X = members.Average(m => m.X) + 60, Y = members.Average(m => m.Y) + 60 };
+                hub = new HubNode { Name = SegmentName(g.Key, segments), PvnId = g.Key, X = members.Average(m => m.X) + 60, Y = members.Average(m => m.Y) + 60, Auto = true };
                 hubs.Add(hub);
             }
             foreach (var e in ends) edges.Add(new Edge(EdgeKind.Hub, g.Key, new() { (e.Vm, e.Nic) }, hub));
         }
         return edges;
+    }
+
+    /// <summary>Removes auto-created hubs no adapter on the canvas uses any more; user-made hubs stay. Returns true if any was removed.</summary>
+    public static bool PruneAutoHubs(List<VmNode> vms, List<HubNode> hubs)
+    {
+        var used = vms.SelectMany(v => v.Nics).Where(n => n.IsSegment).Select(n => n.Net!).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return hubs.RemoveAll(h => h.Auto && !used.Contains(h.PvnId)) > 0;
     }
 
     /// <summary>12 upper-case hex digits without separators, or null if <paramref name="mac"/> is not a MAC.</summary>

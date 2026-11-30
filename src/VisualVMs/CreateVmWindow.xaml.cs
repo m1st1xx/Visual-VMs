@@ -29,6 +29,9 @@ public partial class CreateVmWindow : Window
     {
         (this.platform, this.root) = (platform, root);
         InitializeComponent();
+        if (platform == Platform.VirtualBox)
+            Win11Hint.Text = "ВМ создаётся с EFI и TPM 2.0. Если установщик всё равно пишет, что ПК не соответствует требованиям, нажмите Shift+F10 и выполните:\n"
+                             + @"reg add HKLM\SYSTEM\Setup\LabConfig /v BypassTPMCheck /t REG_DWORD /d 1 /f" + "\nТо же для BypassSecureBootCheck и BypassRAMCheck.";
         OsBox.ItemsSource = Oses.Select(o => o.Label);
         OsBox.SelectedIndex = 0;
         Loaded += (_, _) => NameBox.Focus();
@@ -56,7 +59,7 @@ public partial class CreateVmWindow : Window
         }
         var o = Oses[OsBox.SelectedIndex];
         var r = new CreateVmRequest(NameBox.Text, platform == Platform.VirtualBox ? o.Vbox : o.Vmware, IsoBox.Text.Trim().Trim('"'), ram, cpu, disk, (Purpose)PurposeBox.SelectedIndex);
-        if (Vmware.Validate(r, root) is { } err)
+        if ((platform == Platform.VirtualBox ? Vbox.Validate(r, root) : Vmware.Validate(r, root)) is { } err)
         {
             MessageBox.Show(this, err, Title, MessageBoxButton.OK, MessageBoxImage.Warning);
             return;

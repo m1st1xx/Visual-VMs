@@ -399,6 +399,19 @@ public class TopologyTests
     }
 
     [Fact]
+    public void EmptyAutoHubIsPrunedUserHubStays()
+    {
+        var hubs = new List<HubNode> { new() { Name = "user", PvnId = "u" } };
+        var a = Vm("a", new Nic(0, "pvn", "p1"));
+        Topology.Infer(new() { a }, hubs, Segs);
+        Assert.True(hubs.Single(h => h.PvnId == "p1").Auto);
+        Assert.False(Topology.PruneAutoHubs(new() { Vm("x", new Nic(0, "pvn", "P1")) }, hubs)); // still used (ignore-case)
+        Assert.True(Topology.PruneAutoHubs(new() { Vm("a") }, hubs));
+        Assert.Equal("user", Assert.Single(hubs).Name);
+        Assert.False(Topology.PruneAutoHubs(new(), hubs));
+    }
+
+    [Fact]
     public void SchemeRoundTrip()
     {
         var s = new Scheme { Internet = new(10, 20) };
@@ -555,6 +568,63 @@ public class VboxTests
         Assert.Equal("C:\\a \"q\".vdi", i["SATA-0-0"]);
         Assert.Equal("a\nb", i["desc"]);
         Assert.False(i.ContainsKey("junk line"));
+        Assert.DoesNotContain(i, kv => kv.Key == "" || kv.Value == "nokey");
+    }
+
+    [Fact]
+    public void InaccessibleVm()
+    {
+        // what showvminfo prints for a VM whose .vbox is gone: no "accessible" key
+        Assert.True(Vbox.Inaccessible(Vbox.ParseInfo("name=\"<inaccessible>\"\r\nUUID=\"1599ef0f-9c74-4611-9ec3-7da485cbbc04\"\r\n")));
+        Assert.True(Vbox.Inaccessible(new() { ["accessible"] = "no" }));
+        Assert.False(Vbox.Inaccessible(Vbox.ParseInfo(Info)));
+    }
+
+    [Fact]
+    public void VboxNicsUndoOfNoneSlotRestoresCableAndType()
+    {
+        var n = new VboxNics(Vbox.ParseInfo("nic1=\"nat\"\nnictype1=\"virtio\"\nnic2=\"none\"\ncableconnected2=\"off\"\nnictype2=\"Am79C973\"\n"));
+        Assert.Equal(2, n.AddNic("pvn", "lan"));
+        Assert.Equal(new[] { "--nic2", "intnet", "--intnet2", "lan", "--cable-connected2", "on", "--nic-type2", "virtio" }, n.Args);
+        Assert.Equal(new[] { "--nic2", "none", "--cable-connected2", "off", "--nic-type2", "Am79C973" }, n.Undo);
+    }
+
+    [Fact]
+    public void VboxValidateRejectsNamesVirtualBoxRewrites()
+    {
+        var root = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+        Directory.CreateDirectory(root);
+        var iso = Path.Combine(root, "a.iso");
+        File.WriteAllText(iso, "");
+        try
+        {
+            var ok = new CreateVmRequest("Тест-ВМ (1) v1.2_a", "Debian_64", iso, 2048, 2, 20, Purpose.Router);
+            Assert.Null(Vbox.Validate(ok, root));
+            foreach (var bad in new[] { "PC#1", "a,b", "a+b", ".x", "-x", "a'b", "a😀" })
+                Assert.Contains("Для VirtualBox", Vbox.Validate(ok with { Name = bad }, root));
+            Assert.NotNull(Vbox.Validate(ok with { Name = "" }, root)); // the shared checks still run
+            Assert.NotNull(Vbox.Validate(ok with { Iso = iso + "x" }, root));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void CreateRollbackDeletesOnlyFolderWithoutFiles()
+    {
+        var root = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+        var dir = Path.Combine(root, "vm");
+        Directory.CreateDirectory(Path.Combine(dir, "Logs"));
+        try
+        {
+            Assert.True(Vbox.RollbackDeletes(dir, null));
+            Assert.False(Vbox.RollbackDeletes(dir, dir + "\\")); // existed before createvm
+            Assert.True(Vbox.RollbackDeletes(dir, Path.Combine(root, "other")));
+            File.WriteAllText(Path.Combine(dir, "Logs", "x.log"), "");
+            Assert.False(Vbox.RollbackDeletes(dir, null));
+            Assert.False(Vbox.RollbackDeletes(null, null));
+            Assert.False(Vbox.RollbackDeletes(Path.Combine(root, "gone"), null));
+        }
+        finally { Directory.Delete(root, true); }
     }
 
     [Fact]
@@ -601,6 +671,7 @@ public class VboxTests
         var n = new VboxNics(Vbox.ParseInfo("nic1=\"none\"\nnic2=\"none\"\nnictype1=\"Am79C973\"\n"));
         Assert.Equal(1, n.AddNic("nat"));
         Assert.Equal(new[] { "--nic1", "nat", "--cable-connected1", "on" }, n.Args);
+        Assert.Equal(new[] { "--nic1", "none", "--nic-type1", "Am79C973" }, n.Undo);
     }
 
     [Fact]
@@ -851,6 +922,32 @@ public class PlatformModelTests
             Assert.ThrowsAny<System.Text.Json.JsonException>(() => Scheme.Load(path));
             File.WriteAllText(path, "{\"platform\":7}");
             Assert.ThrowsAny<System.Text.Json.JsonException>(() => Scheme.Load(path));
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public void SchemeLoadDropsDuplicateVmsAndKeepsAutoFlag()
+    {
+        var path = Temp();
+        try
+        {
+            File.WriteAllText(path, """
+                {"vms":[{"vmx":"C:\\a\\a.vmx","x":1},{"vmx":"c:\\A\\.\\A.VMX","x":2},{"vmx":"C:\\b\\b.vmx"}],
+                 "hubs":[{"name":"h","pvnId":"52 ab 01 02 03 04 05 06-07 08 09 0a 0b 0c 0d 0e","auto":true}]}
+                """);
+            var s = Scheme.Load(path);
+            Assert.Equal(new[] { 1d, 0d }, s.Vms.Select(v => v.X)); // first entry wins
+            Assert.True(Assert.Single(s.Hubs).Auto);
+            s.Hubs.Add(new HubNode { Name = "u", PvnId = "52 ab 01 02 03 04 05 06-07 08 09 0a 0b 0c 0d 0f" });
+            s.Save(path);
+            Assert.Single(Regex.Matches(File.ReadAllText(path), "\"auto\": true"));
+            Assert.DoesNotContain("\"auto\": false", File.ReadAllText(path));
+
+            File.WriteAllText(path, """
+                {"platform":"VirtualBox","vms":[{"uuid":"1599ef0f-9c74-4611-9ec3-7da485cbbc04"},{"uuid":"{1599EF0F-9C74-4611-9EC3-7DA485CBBC04}"}]}
+                """);
+            Assert.Single(Scheme.Load(path).Vms);
         }
         finally { File.Delete(path); }
     }
