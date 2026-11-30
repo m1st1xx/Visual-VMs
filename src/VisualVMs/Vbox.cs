@@ -124,16 +124,21 @@ public class Vbox : IHypervisor
     public static bool IsIntnetName(string? s) =>
         !string.IsNullOrWhiteSpace(s) && s.Length <= 100 && s[0] != '-' && KvFile.IsSafeValue(s) && !s.Any(char.IsControl);
 
-    /// <summary>An inaccessible VM (settings file missing/broken) reports name="&lt;inaccessible&gt;".</summary>
+    /// <summary>Only in case some version's showvminfo succeeds for an inaccessible VM: VirtualBox 7.2.22 fails it instead
+    /// (E_ACCESSDENIED, empty stdout), which Read tells apart with <see cref="ListedName"/>.</summary>
     public static bool Inaccessible(Dictionary<string, string> info) =>
         info.GetValueOrDefault("name") == "<inaccessible>" || info.GetValueOrDefault("accessible") == "no";
+
+    /// <summary>The name `list vms` shows for <paramref name="uuid"/> ("&lt;inaccessible&gt;" when its files are gone), or null if it is not registered.</summary>
+    public static string? ListedName(string listVms, string uuid) =>
+        Regex.Match(listVms, $@"^""(.*)"" \{{{Regex.Escape(uuid)}\}}\r?$", RegexOptions.Multiline | RegexOptions.IgnoreCase) is { Success: true } m ? m.Groups[1].Value : null;
 
     public static bool IsSaved(Dictionary<string, string> info) => info.GetValueOrDefault("VMState") is "saved" or "aborted-saved";
 
     /// <summary>VirtualBox rewrites a machine folder/file name outside this set (sanitiseMachineFilename), so such names are refused.</summary>
     public static string? Validate(CreateVmRequest r, string root) =>
         r.Name.Length > 0 && (r.Name[0] is '.' or '-' || !r.Name.All(c => c is ' ' or '(' or ')' or '-' or '.' or '_' or (>= '0' and <= '9')
-                                                                          or (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= ' ' and <= '힯')))
+                                                                          or (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '\u00A0' and <= '\uD7AF')))
             ? "Для VirtualBox имя может содержать только буквы, цифры, пробел, ( ) - . _ и не может начинаться с . или -"
             : Vmware.Validate(r, root);
 
@@ -154,18 +159,37 @@ public class Vbox : IHypervisor
         if (vm.Name == "") vm.Name = Path.GetFileNameWithoutExtension(vm.Vmx) is { Length: > 0 } n ? n : vm.Uuid!;
         var r = await Vmware.Run(Manage, ["showvminfo", vm.Uuid!, "--machinereadable"]);
         var info = r.Ok ? ParseInfo(r.Out) : null;
-        if (info == null && !r.Out.Contains("Could not find a registered machine", StringComparison.OrdinalIgnoreCase))
-            return $"{vm.Name}: {(r.Out.Length > 0 ? r.Out : "Команда завершилась с ошибкой")}";
+        string? listed = null;
+        if (info == null)
+        {
+            // an inaccessible VM fails showvminfo (E_ACCESSDENIED): only `list vms` tells it from a real error
+            var list = await ListVms();
+            listed = list.Ok ? ListedName(list.Out, vm.Uuid!) : "";
+            if (listed is not (null or "<inaccessible>"))
+                return $"{vm.Name}: {(r.Out.Length > 0 ? r.Out : "Команда завершилась с ошибкой")}";
+        }
         if (info == null || Inaccessible(info))
         {
-            (vm.Missing, vm.Saved, vm.Nics) = (true, false, new());
+            // NICs cleared so no stale cables are drawn
+            (vm.Missing, vm.Inaccessible, vm.Saved, vm.Nics) = (true, info != null || listed != null, false, new());
             return null;
         }
-        (vm.Missing, vm.Saved) = (false, IsSaved(info));
+        (vm.Missing, vm.Inaccessible, vm.Saved) = (false, false, IsSaved(info));
         if (info.GetValueOrDefault("name") is { Length: > 0 } name) vm.Name = name;
         if (info.GetValueOrDefault("CfgFile") is { Length: > 0 } cfg) vm.Vmx = cfg;
         vm.Nics = ParseNics(info);
         return null;
+    }
+
+    Task<(bool Ok, string Out)>? vmsList;
+    DateTime vmsListAt;
+
+    /// <summary>`list vms`, shared by the parallel reads of one Resync (they all run on the UI thread).</summary>
+    Task<(bool Ok, string Out)> ListVms()
+    {
+        if (vmsList == null || DateTime.Now - vmsListAt > TimeSpan.FromSeconds(5))
+            (vmsList, vmsListAt) = (Vmware.Run(Manage, ["list", "vms"], 30000), DateTime.Now);
+        return vmsList;
     }
 
     public async Task<Dictionary<string, string>> Segments(IEnumerable<VmNode> canvas)
@@ -291,6 +315,8 @@ public class Vbox : IHypervisor
                 await Vmware.Run(Manage, ["unregistervm", uuid, "--delete"], 120000);
                 if (vdi != null && File.Exists(vdi)) await Vmware.Run(Manage, ["closemedium", "disk", vdi, "--delete"], 60000);
                 if (RollbackDeletes(dir, existed ? guess : null)) Directory.Delete(dir!, true);
+                // unregistervm --delete also removes the empty folder that was there before
+                if (existed) Directory.CreateDirectory(guess);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) { }
             throw;

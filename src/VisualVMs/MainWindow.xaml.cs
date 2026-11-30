@@ -26,6 +26,7 @@ public partial class MainWindow : Window
     Scheme scheme = new();
     string? path;
     bool dirty, busy, polling;
+    string? syncMsg; // status-bar error of the last Resync
     List<Edge> edges = new();
     Dictionary<string, string> segments = new();
     HashSet<string> running = new(StringComparer.OrdinalIgnoreCase);
@@ -116,11 +117,14 @@ public partial class MainWindow : Window
         }
         if (s != scheme) return; // another scheme was opened meanwhile
         segments = segs;
-        if ((err ?? warn) is { } msg) Status.Text = msg;
+        var msg = err ?? warn;
+        if (msg != null) Status.Text = msg;
+        else if (Status.Text == syncMsg) Status.Text = ""; // a clean read clears only the message an earlier read left
+        syncMsg = msg;
         int hubs = scheme.Hubs.Count;
-        // only after a clean read: a failed read leaves VMs without NICs and would empty every hub
-        bool pruned = err == null && Topology.PruneAutoHubs(scheme.Vms, scheme.Hubs);
         edges = Topology.Infer(scheme.Vms, scheme.Hubs, segments);
+        // only after a clean read: a failed read leaves VMs without NICs and would empty every hub
+        bool pruned = err == null && Topology.PruneAutoHubs(scheme.Vms, edges, scheme.Hubs);
         if (pruned || scheme.Hubs.Count != hubs) MarkDirty();
         Redraw();
     }
@@ -148,6 +152,7 @@ public partial class MainWindow : Window
         dots.Clear();
         dupes = Topology.DuplicateMacs(scheme.Vms);
         var labels = new List<(Point From, Point To, string Text)>();
+        var boxes = new List<Rect>();
         foreach (var e in edges)
         {
             var a = Center(e.Ends[0].Vm);
@@ -161,7 +166,9 @@ public partial class MainWindow : Window
             Board.Children.Add(new Line
             {
                 X1 = a.X, Y1 = a.Y, X2 = b.X, Y2 = b.Y, Stroke = Brushes.Transparent, StrokeThickness = 14, Tag = e, Cursor = Cursors.Hand,
-                ToolTip = (e.Kind == EdgeKind.Nat ? "NAT" : e.Hub?.Name ?? Topology.SegmentName(e.PvnId!, segments)) + (off ? " (кабель отключён)" : ""),
+                // names the adapters too: a label that finds no free spot is not drawn
+                ToolTip = (e.Kind == EdgeKind.Nat ? "NAT" : e.Hub?.Name ?? Topology.SegmentName(e.PvnId!, segments)) + (off ? " (кабель отключён)" : "")
+                          + "\n" + string.Join(" ↔ ", e.Ends.Select(x => $"{x.Vm.Name}: {Hv.NicName(x.Nic)}")),
             });
             if (settings.AdapterLabels)
             {
@@ -170,12 +177,12 @@ public partial class MainWindow : Window
             }
         }
         foreach (var h in scheme.Hubs)
-            Place(new StackPanel
+            boxes.Add(Place(new StackPanel
             {
                 Width = 90, Background = Brushes.Transparent, Tag = h,
                 Children = { new Ellipse { Width = 36, Height = 36, Fill = Hex("#C8E6C9"), Stroke = Hex("#2E7D32"), StrokeThickness = 2 }, Label(h.Name) },
-            }, h.X, h.Y, 18);
-        Place(Node("Cloud", "#F5F5F5", "Интернет", InternetKey), scheme.Internet.X, scheme.Internet.Y, 24);
+            }, h.X, h.Y, 18));
+        boxes.Add(Place(Node("Cloud", "#F5F5F5", "Интернет", InternetKey), scheme.Internet.X, scheme.Internet.Y, 24));
         foreach (var vm in scheme.Vms)
         {
             var dot = new Ellipse { Width = 10, Height = 10, Stroke = Brushes.White, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top };
@@ -187,32 +194,37 @@ public partial class MainWindow : Window
             ToolTipService.SetInitialShowDelay(el, 300);
             ToolTipService.SetShowDuration(el, 60000);
             el.ToolTipOpening += (_, _) => ShowInfo(vm, tt);
-            Place(el, vm.X, vm.Y, 24);
+            boxes.Add(Place(el, vm.X, vm.Y, 24));
         }
         // on top of the icons so they stay readable
-        foreach (var (from, to, text) in labels) AdapterLabel(from, to, text);
+        foreach (var (from, to, text) in labels)
+        {
+            var tb = new TextBlock { Text = text, FontSize = 10, Background = new SolidColorBrush(Color.FromArgb(200, 255, 255, 255)), IsHitTestVisible = false };
+            tb.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            if (LabelSpot(from, to, tb.DesiredSize, boxes) is not { } r) continue;
+            boxes.Add(r);
+            Canvas.SetLeft(tb, r.X);
+            Canvas.SetTop(tb, r.Y);
+            Board.Children.Add(tb);
+        }
         UpdateDots();
         if (rubber != null) Board.Children.Add(rubber);
     }
 
-    void AdapterLabel(Point from, Point to, string text)
+    /// <summary>Where an adapter label of <paramref name="size"/> goes on the cable from→to: centred on the cable, sliding out from
+    /// <paramref name="from"/> in 2 px steps to the first spot that overlaps no obstacle (node boxes, placed labels); null if none before <paramref name="to"/>.</summary>
+    public static Rect? LabelSpot(Point from, Point to, Size size, IReadOnlyList<Rect> obstacles)
     {
         var v = to - from;
         double d = v.Length;
-        if (d < 1) return;
-        var u = v / d;
-        var tb = new TextBlock { Text = text, FontSize = 10, Background = new SolidColorBrush(Color.FromArgb(200, 255, 255, 255)), IsHitTestVisible = false };
-        tb.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-        // half of the label's extent along the cable
-        double half = Math.Abs(u.X) * tb.DesiredSize.Width / 2 + Math.Abs(u.Y) * tb.DesiredSize.Height / 2;
-        // just outside the node (icon + name reach ~50 px from its center); a cable too short for both ends' labels gets them at 1/3 and 2/3
-        double along = 50 + half;
-        if (d < 2 * (along + half)) along = d / 3;
-        // a few px to the side so labels of near-parallel cables do not stack
-        var p = from + u * along + new Vector(-u.Y, u.X) * 8;
-        Canvas.SetLeft(tb, p.X - tb.DesiredSize.Width / 2);
-        Canvas.SetTop(tb, p.Y - tb.DesiredSize.Height / 2);
-        Board.Children.Add(tb);
+        if (d < 1) return null;
+        v /= d;
+        for (double along = 0; along <= d; along += 2)
+        {
+            var r = new Rect(from + v * along - new Vector(size.Width / 2, size.Height / 2), size);
+            if (!obstacles.Any(o => o.IntersectsWith(r))) return r;
+        }
+        return null;
     }
 
     /// <summary>Orange "!" when an adapter of this VM shares its MAC with another adapter on the canvas.</summary>
@@ -259,11 +271,12 @@ public partial class MainWindow : Window
         var net = t is { IsCompletedSuccessfully: true } ? t.Result
             : t is { IsFaulted: true } ? new GuestNet(t.Exception!.GetBaseException().Message, null, new()) : null;
         bool loading = t is { IsCompleted: false };
-        var head = $"{vm.Name} — {(vm.Missing ? "не найдена" : on ? "включена" : vm.Saved ? "сохранена" : "выключена")}";
+        var head = $"{vm.Name} — {(vm.Inaccessible ? "недоступна" : vm.Missing ? "не найдена" : on ? "включена" : vm.Saved ? "сохранена" : "выключена")}";
         if (net?.SingleIp is { } single) head += $"\nIP гостя: {single} (VMware сообщает один адрес)";
         var p = new StackPanel { Children = { new TextBlock { Text = head, FontWeight = FontWeights.Bold } } };
-        if (vm.Nics.Count == 0) p.Children.Add(new TextBlock { Text = vm.Missing ? "ВМ не найдена" : "Нет сетевых адаптеров" });
-        var why = !on ? "ВМ выключена" : net?.Note ?? "адрес не сообщён";
+        if (vm.Nics.Count == 0)
+            p.Children.Add(new TextBlock { Text = vm.Inaccessible ? "ВМ недоступна (файлы ВМ перемещены или удалены)" : vm.Missing ? "ВМ не найдена" : "Нет сетевых адаптеров" });
+        var why = on ? net?.Note ?? "адрес не сообщён" : vm.Saved ? "ВМ сохранена" : "ВМ выключена";
         foreach (var n in vm.Nics)
         {
             var mac = Topology.NormMac(n.Mac);
@@ -293,11 +306,14 @@ public partial class MainWindow : Window
         return new StackPanel { Width = 90, Background = Brushes.Transparent, Tag = tag, Children = { g, Label(name) } };
     }
 
-    void Place(FrameworkElement el, double x, double y, double halfHeight)
+    /// <summary>Returns the node's box (icon + name) that adapter labels keep clear of.</summary>
+    Rect Place(FrameworkElement el, double x, double y, double halfHeight)
     {
         Canvas.SetLeft(el, x - 45);
         Canvas.SetTop(el, y - halfHeight);
         Board.Children.Add(el);
+        el.Measure(new Size(90, double.PositiveInfinity));
+        return new Rect(x - 45, y - halfHeight, 90, el.DesiredSize.Height);
     }
 
     void UpdateDots()

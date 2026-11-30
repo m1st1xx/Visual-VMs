@@ -32,6 +32,8 @@ public class VmNode
     [JsonIgnore] public string Name { get; set; } = "";
     [JsonIgnore] public List<Nic> Nics { get; set; } = new();
     [JsonIgnore] public bool Missing { get; set; }
+    /// <summary>VirtualBox: Missing because the VM is registered but its files are gone ("&lt;inaccessible&gt;").</summary>
+    [JsonIgnore] public bool Inaccessible { get; set; }
     /// <summary>VirtualBox saved / aborted-saved state, as of the last read.</summary>
     [JsonIgnore] public bool Saved { get; set; }
     [JsonIgnore] public string Id => Uuid ?? Path.GetFullPath(Vmx);
@@ -151,12 +153,15 @@ public static class Topology
         foreach (var g in groups)
         {
             var ends = g.ToList();
-            var hub = hubs.FirstOrDefault(h => h.PvnId.Equals(g.Key, StringComparison.OrdinalIgnoreCase));
+            bool Same(HubNode h) => h.PvnId.Equals(g.Key, StringComparison.OrdinalIgnoreCase);
+            // only a user hub forces hub edges; an auto hub is re-decided every time (e.g. made while a peer was unreadable)
+            var hub = hubs.FirstOrDefault(h => !h.Auto && Same(h));
             if (hub == null && ends.Count == 2 && ends[0].Vm != ends[1].Vm)
             {
                 edges.Add(new Edge(EdgeKind.Direct, g.Key, ends.Select(e => (e.Vm, e.Nic)).ToList(), null));
                 continue;
             }
+            hub ??= hubs.FirstOrDefault(Same);
             if (hub == null)
             {
                 var members = ends.Select(e => e.Vm).Distinct().ToList();
@@ -168,12 +173,10 @@ public static class Topology
         return edges;
     }
 
-    /// <summary>Removes auto-created hubs no adapter on the canvas uses any more; user-made hubs stay. Returns true if any was removed.</summary>
-    public static bool PruneAutoHubs(List<VmNode> vms, List<HubNode> hubs)
-    {
-        var used = vms.SelectMany(v => v.Nics).Where(n => n.IsSegment).Select(n => n.Net!).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        return hubs.RemoveAll(h => h.Auto && !used.Contains(h.PvnId)) > 0;
-    }
+    /// <summary>Removes auto-created hubs no edge goes to (call after Infer); user-made hubs stay. Does nothing while a VM is
+    /// Missing: its adapters are unknown (a lab on an unplugged disk keeps its hubs). Returns true if any was removed.</summary>
+    public static bool PruneAutoHubs(List<VmNode> vms, List<Edge> edges, List<HubNode> hubs) =>
+        !vms.Any(v => v.Missing) && hubs.RemoveAll(h => h.Auto && !edges.Any(e => e.Hub == h)) > 0;
 
     /// <summary>12 upper-case hex digits without separators, or null if <paramref name="mac"/> is not a MAC.</summary>
     public static string? NormMac(string? mac)

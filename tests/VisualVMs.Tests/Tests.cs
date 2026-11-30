@@ -405,10 +405,74 @@ public class TopologyTests
         var a = Vm("a", new Nic(0, "pvn", "p1"));
         Topology.Infer(new() { a }, hubs, Segs);
         Assert.True(hubs.Single(h => h.PvnId == "p1").Auto);
-        Assert.False(Topology.PruneAutoHubs(new() { Vm("x", new Nic(0, "pvn", "P1")) }, hubs)); // still used (ignore-case)
-        Assert.True(Topology.PruneAutoHubs(new() { Vm("a") }, hubs));
+        var x = new List<VmNode> { Vm("x", new Nic(0, "pvn", "P1")) };
+        Assert.False(Topology.PruneAutoHubs(x, Topology.Infer(x, hubs, Segs), hubs)); // still used (ignore-case)
+        var gone = new List<VmNode> { Vm("a") };
+        Assert.True(Topology.PruneAutoHubs(gone, Topology.Infer(gone, hubs, Segs), hubs));
         Assert.Equal("user", Assert.Single(hubs).Name);
-        Assert.False(Topology.PruneAutoHubs(new(), hubs));
+        Assert.False(Topology.PruneAutoHubs(new(), new(), hubs));
+    }
+
+    // QA round 2: an auto hub made while the peer was unreadable must turn back into a direct cable
+    [Fact]
+    public void AutoHubIsReDecidedUserHubIsNot()
+    {
+        var a = Vm("a", new Nic(1, "pvn", "p1"));
+        var b = Vm("b");
+        var hubs = new List<HubNode>();
+        Topology.Infer(new() { a, b }, hubs, Segs); // b unreadable: a alone on p1 -> auto hub
+        var auto = Assert.Single(hubs);
+        Assert.True(auto.Auto);
+        b.Nics = new() { new Nic(2, "pvn", "p1") };
+        var vms = new List<VmNode> { a, b };
+        var e = Topology.Infer(vms, hubs, Segs);
+        Assert.Equal(EdgeKind.Direct, Assert.Single(e).Kind);
+        Assert.True(Topology.PruneAutoHubs(vms, e, hubs));
+        Assert.Empty(hubs);
+
+        // a third member reuses the existing auto hub (position kept) instead of making a new one
+        hubs.Add(auto);
+        auto.X = 7;
+        var c = Vm("c", new Nic(0, "pvn", "p1"));
+        e = Topology.Infer(new() { a, b, c }, hubs, Segs);
+        Assert.All(e, x => Assert.Same(auto, x.Hub));
+        Assert.Equal(7, Assert.Single(hubs).X);
+
+        // a user hub still forces hub edges for two VMs
+        var user = new List<HubNode> { new() { Name = "sw", PvnId = "p1" } };
+        Assert.All(Topology.Infer(vms, user, Segs), x => Assert.Equal(EdgeKind.Hub, x.Kind));
+    }
+
+    // review: a lab on an unplugged disk must not lose its hub layout
+    [Fact]
+    public void NoPruneWhileAVmIsMissing()
+    {
+        var hubs = new List<HubNode> { new() { Name = "lan1", PvnId = "p1", Auto = true } };
+        var vms = new List<VmNode> { Vm("a"), new() { Vmx = "gone.vmx", Missing = true } };
+        Assert.False(Topology.PruneAutoHubs(vms, Topology.Infer(vms, hubs, Segs), hubs));
+        Assert.Single(hubs);
+        vms.RemoveAt(1);
+        Assert.True(Topology.PruneAutoHubs(vms, Topology.Infer(vms, hubs, Segs), hubs));
+    }
+
+    [Fact]
+    public void AdapterLabelKeepsClearOfNodesAndOtherLabels()
+    {
+        var size = new System.Windows.Size(40, 14);
+        var a = new System.Windows.Rect(55, 76, 90, 64); // node box (icon + name) around (100, 100)
+        var b = new System.Windows.Rect(255, 76, 90, 64); // around (300, 100)
+        var boxes = new List<System.Windows.Rect> { a, b };
+        var r = MainWindow.LabelSpot(new(100, 100), new(300, 100), size, boxes)!.Value;
+        Assert.False(r.IntersectsWith(a) || r.IntersectsWith(b));
+        Assert.Equal(100, r.Y + r.Height / 2); // on the cable
+        Assert.InRange(r.Left, 145, 150); // just outside the node
+        boxes.Add(r);
+        var r2 = MainWindow.LabelSpot(new(100, 100), new(300, 100), size, boxes)!.Value;
+        Assert.False(r2.IntersectsWith(r));
+        Assert.True(r2.Left > r.Right);
+        // short cable: no free spot between the boxes -> no label
+        Assert.Null(MainWindow.LabelSpot(new(100, 100), new(200, 100), size, new[] { a, new System.Windows.Rect(155, 76, 90, 64) }));
+        Assert.Null(MainWindow.LabelSpot(new(100, 100), new(100, 100), size, boxes));
     }
 
     [Fact]
@@ -574,10 +638,21 @@ public class VboxTests
     [Fact]
     public void InaccessibleVm()
     {
-        // what showvminfo prints for a VM whose .vbox is gone: no "accessible" key
+        // fallback only: real VirtualBox 7.2.22 fails showvminfo for such a VM (E_ACCESSDENIED, empty stdout), see VboxListedName
         Assert.True(Vbox.Inaccessible(Vbox.ParseInfo("name=\"<inaccessible>\"\r\nUUID=\"1599ef0f-9c74-4611-9ec3-7da485cbbc04\"\r\n")));
         Assert.True(Vbox.Inaccessible(new() { ["accessible"] = "no" }));
         Assert.False(Vbox.Inaccessible(Vbox.ParseInfo(Info)));
+    }
+
+    // QA round 2 on VirtualBox 7.2.22: folder renamed + VBoxSVC restarted -> list vms shows "<inaccessible>" for that UUID
+    [Fact]
+    public void VboxListedName()
+    {
+        const string list = "\"lab 1\" {1599ef0f-9c74-4611-9ec3-7da485cbbc04}\r\n\"<inaccessible>\" {aaaaaaaa-0000-0000-0000-00000000000b}\r\n";
+        Assert.Equal("<inaccessible>", Vbox.ListedName(list, "AAAAAAAA-0000-0000-0000-00000000000B"));
+        Assert.Equal("lab 1", Vbox.ListedName(list, "1599ef0f-9c74-4611-9ec3-7da485cbbc04"));
+        Assert.Null(Vbox.ListedName(list, "bbbbbbbb-0000-0000-0000-00000000000b")); // unregistered -> "не найдена"
+        Assert.Null(Vbox.ListedName("", "1599ef0f-9c74-4611-9ec3-7da485cbbc04"));
     }
 
     [Fact]
